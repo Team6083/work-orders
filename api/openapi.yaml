@@ -1,0 +1,726 @@
+openapi: 3.1.0
+info:
+  title: work-orders API
+  version: 1.0.0
+  summary: Manufacturing work order service.
+  description: |
+    Tracks manufacturing work orders.
+
+    Conventions:
+
+    * Every endpoint lives under `/api/v1`. JSON fields and query parameters are
+      camelCase; enum values are lower snake_case; times are RFC 3339 UTC.
+    * Errors use the envelope `{"error": {"code", "message", "details"}}`.
+    * Every endpoint needs an access token; there is no anonymous access. A
+      signed-in caller without a role that may use the service gets 403
+      `missing_role` everywhere except `GET /me`.
+    * Permissions are scopes held on a workshop. Every allowed caller holds
+      `work_orders:view` and `work_orders:create`; role bindings add to them,
+      and a server admin holds every scope on every workshop.
+    * Checks run in this order: 401, 403 `missing_role`, 404 unknown workshop,
+      403 `forbidden`, 404 unknown sub-resource (also one of another workshop),
+      `If-Match`, body validation, 409.
+    * Processes and bindings are versioned. Creates and updates return a strong
+      `ETag` (for example `"3"`); `PATCH` and `DELETE` must send `If-Match`. A
+      missing header or `*` returns 428 `if_match_required`; a stale or weak tag
+      returns 412 `version_conflict`; a malformed header returns 400
+      `invalid_request` with `details.fields[].field` set to `If-Match`.
+    * A modification that changes nothing is not written, does not bump the
+      version and returns 200 with the unchanged `ETag`.
+    * Request bodies are limited to 1 MiB (413 `payload_too_large`). Unknown body
+      fields and names with leading or trailing whitespace return 400.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: /api/v1
+    description: Relative to the service origin.
+tags:
+  - name: Identity
+    description: The calling user.
+  - name: Workshops
+    description: Places that make things. Access is granted per workshop.
+  - name: Processes
+    description: Machining processes a workshop offers.
+  - name: Bindings
+    description: Roles given to groups, roles and users on a workshop.
+  - name: Users
+    description: Users who have signed in.
+security:
+  - bearerAuth: []
+paths:
+  /me:
+    get:
+      tags: [Identity]
+      operationId: getMe
+      summary: Current user
+      description: |
+        Answered from the access token. A caller without a role that may use the
+        service also gets 200, with `allowed` false.
+      responses:
+        "200":
+          description: The caller.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Me"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /workshops:
+    get:
+      tags: [Workshops]
+      operationId: listWorkshops
+      summary: List workshops with the roles and scopes of the caller
+      responses:
+        "200":
+          description: The default workshop first, then by key.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkshopList"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /roles:
+    get:
+      tags: [Workshops]
+      operationId: listRoles
+      summary: List the built-in roles
+      responses:
+        "200":
+          description: The roles.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RoleList"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /workshops/{key}/processes:
+    parameters:
+      - {$ref: "#/components/parameters/WorkshopKey"}
+    get:
+      tags: [Processes]
+      operationId: listProcesses
+      summary: List processes (any allowed caller)
+      description: |
+        Sorted by `sortOrder`, then name ignoring case, then id. Not paginated.
+      parameters:
+        - {name: status, in: query, required: false, description: Only processes with this status., schema: {$ref: "#/components/schemas/ProcessStatus"}}
+      responses:
+        "200":
+          description: All matching processes.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ProcessList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    post:
+      tags: [Processes]
+      operationId: createProcess
+      summary: Add a process (`workshop:manage_settings`)
+      description: |
+        New processes are `active`. Writes the audit record `process_create`.
+        409 `process_exists`: the name is taken, ignoring case.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProcessCreate"}
+      responses:
+        "201":
+          description: Created.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            Location: {$ref: "#/components/headers/Location"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Process"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409": {$ref: "#/components/responses/ProcessExists"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /workshops/{key}/processes/{processId}:
+    parameters:
+      - {$ref: "#/components/parameters/WorkshopKey"}
+      - {$ref: "#/components/parameters/ProcessId"}
+    patch:
+      tags: [Processes]
+      operationId: updateProcess
+      summary: Rename, retire, reactivate or reorder a process (`workshop:manage_settings`)
+      description: |
+        Processes cannot be deleted, only retired. A change writes the audit record `process_update`.
+        409 `process_exists`: the name is taken, ignoring case.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ProcessUpdate"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Process"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409": {$ref: "#/components/responses/ProcessExists"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /workshops/{key}/bindings:
+    parameters:
+      - {$ref: "#/components/parameters/WorkshopKey"}
+    get:
+      tags: [Bindings]
+      operationId: listBindings
+      summary: List role bindings (`workshop:manage_members`)
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of bindings. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BindingPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    post:
+      tags: [Bindings]
+      operationId: createBinding
+      summary: Give a subject roles (`workshop:manage_members`)
+      description: |
+        Writes the audit record `binding_create`.
+        409 `binding_exists`: the subject already has a binding on this workshop.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BindingCreate"}
+      responses:
+        "201":
+          description: Created.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            Location: {$ref: "#/components/headers/Location"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Binding"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409": {$ref: "#/components/responses/BindingExists"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /workshops/{key}/bindings/{bindingId}:
+    parameters:
+      - {$ref: "#/components/parameters/WorkshopKey"}
+      - {$ref: "#/components/parameters/BindingId"}
+    patch:
+      tags: [Bindings]
+      operationId: updateBinding
+      summary: Replace the roles of a binding (`workshop:manage_members`)
+      description: |
+        The same roles in any order change nothing. A change writes the audit record `binding_update`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BindingUpdate"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Binding"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    delete:
+      tags: [Bindings]
+      operationId: deleteBinding
+      summary: Remove a binding (`workshop:manage_members`)
+      description: |
+        Writes the audit record `binding_delete`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "204":
+          description: Deleted.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /users:
+    get:
+      tags: [Users]
+      operationId: searchUsers
+      summary: Search users, to assign work or to bind individuals
+      description: |
+        Needs `work_orders:manage` or `workshop:manage_members` on any workshop. Prefix search, ignoring case, on email, name,
+        nickname, given name, family name, and family name directly followed by given name. Not paginated; at most 20 results.
+      parameters:
+        - {name: query, in: query, required: false, description: Prefix of the email or of a name., schema: {type: string}}
+        - {name: limit, in: query, required: false, description: Maximum number of results; larger values are clamped., schema: {type: integer, minimum: 1, default: 20}}
+      responses:
+        "200":
+          description: Matching users, by name then email.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/UserList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Keycloak access token whose `aud` contains the service audience.
+  headers:
+    ETag:
+      description: Strong entity tag of the resource, its `version` in quotes, for example `"3"`.
+      schema: {type: string}
+    Location:
+      description: URL of the created resource.
+      schema: {type: string}
+    XRequestID:
+      description: Request identifier, echoed from the request or generated.
+      schema: {type: string}
+    XAppVersion:
+      description: Service version, without a leading `v`.
+      schema: {type: string}
+    XAppCommit:
+      description: Commit the service was built from.
+      schema: {type: string}
+  parameters:
+    WorkshopKey:
+      name: key
+      in: path
+      required: true
+      description: Workshop key. An unknown one returns 404.
+      schema: {type: string}
+    ProcessId:
+      name: processId
+      in: path
+      required: true
+      schema: {type: string}
+    BindingId:
+      name: bindingId
+      in: path
+      required: true
+      schema: {type: string}
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: |
+        The `ETag` of the resource as last read. Missing or `*` returns 428; a stale
+        or weak tag returns 412; a malformed value or more than one tag returns 400.
+      schema: {type: string, examples: ['"3"']}
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from `nextCursor` of the previous page.
+      schema: {type: string}
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size. Values above the maximum are clamped; values below 1 or not numeric return 400.
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+  responses:
+    BadRequest:
+      description: |
+        `invalid_request`: validation failed. Field errors are in `details.fields`;
+        a malformed `If-Match` is reported with `field` set to `If-Match`.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    Forbidden:
+      description: "`forbidden` (the caller lacks the needed scope) or `missing_role` (the caller has no role that allows using the service)."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    MissingRole:
+      description: "`missing_role`: the token does not match `ALLOWED_ROLES`."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    NotFound:
+      description: "`not_found`: the resource does not exist."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    ProcessExists:
+      description: "`process_exists`: a process of this workshop has this name, ignoring case."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    BindingExists:
+      description: "`binding_exists`: the subject already has a binding on this workshop."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    PreconditionFailed:
+      description: "`version_conflict`: the resource was changed by someone else."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    PayloadTooLarge:
+      description: "`payload_too_large`: the body exceeds 1 MiB."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    PreconditionRequired:
+      description: "`if_match_required`: `If-Match` is missing or is `*`."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    Unauthenticated:
+      description: "`unauthenticated`: the access token is missing or invalid."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    MethodNotAllowed:
+      description: "`method_not_allowed`."
+      headers:
+        Allow:
+          description: The methods the path supports.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    InternalError:
+      description: "`internal_error`."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+    ServiceUnavailable:
+      description: "`upstream_unavailable`: the identity provider cannot be reached and no signing keys are cached."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
+  schemas:
+    NameProfile:
+      type: object
+      description: >-
+        The name claims of an access token, unchanged. Empty claims are left out; the
+        object is omitted when none is known.
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        name: {type: string, minLength: 1, maxLength: 200}
+        given_name: {type: string, minLength: 1, maxLength: 200}
+        family_name: {type: string, minLength: 1, maxLength: 200}
+        middle_name: {type: string, minLength: 1, maxLength: 200}
+        nickname: {type: string, minLength: 1, maxLength: 200}
+        name_preference: {type: string, minLength: 1, maxLength: 200}
+        name_order_preference: {type: string, minLength: 1, maxLength: 200}
+    Me:
+      type: object
+      required: [sub, name, email, roles, isAdmin, allowed]
+      properties:
+        sub: {type: string}
+        name: {type: string}
+        email: {type: string, description: May be empty.}
+        roles:
+          type: array
+          description: Roles of the caller on any workshop, in role table order; `["admin"]` for a server admin.
+          items: {$ref: "#/components/schemas/RoleKey"}
+        isAdmin: {type: boolean, description: True when the token matches `ADMIN_ROLES`.}
+        allowed: {type: boolean, description: True when the caller may use the service.}
+        profile: {$ref: "#/components/schemas/NameProfile"}
+    Scope:
+      type: string
+      enum:
+        - work_orders:view
+        - work_orders:create
+        - work_orders:produce
+        - work_orders:inspect
+        - work_orders:manage
+        - workshop:manage_members
+        - workshop:manage_settings
+    RoleKey:
+      type: string
+      enum: [maker, inspector, production_manager, admin]
+    Actor:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: string, description: Token `sub`.}
+        name: {type: string, description: The current name of the user, or the id when unknown.}
+        profile: {$ref: "#/components/schemas/NameProfile"}
+    Workshop:
+      type: object
+      required: [key, name, isDefault, stockPartsEnabled, myRoles, myScopes]
+      properties:
+        key: {type: string}
+        name: {type: string}
+        isDefault: {type: boolean}
+        stockPartsEnabled: {type: boolean, description: Whether stock parts can be searched. Currently always false.}
+        myRoles:
+          type: array
+          items: {$ref: "#/components/schemas/RoleKey"}
+        myScopes:
+          type: array
+          items: {$ref: "#/components/schemas/Scope"}
+    WorkshopList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Workshop"}
+    Role:
+      type: object
+      required: [key, name, builtIn, scopes]
+      properties:
+        key: {$ref: "#/components/schemas/RoleKey"}
+        name: {type: string}
+        builtIn: {type: boolean}
+        scopes:
+          type: array
+          items: {$ref: "#/components/schemas/Scope"}
+    RoleList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Role"}
+    ProcessStatus:
+      type: string
+      enum: [active, retired]
+    ProcessName:
+      type: string
+      minLength: 1
+      maxLength: 50
+      description: No leading or trailing whitespace. Unique in the workshop, ignoring case.
+    Process:
+      type: object
+      required: [id, name, status, sortOrder, version, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        status: {$ref: "#/components/schemas/ProcessStatus"}
+        sortOrder: {type: integer, format: int32}
+        version: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    ProcessList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Process"}
+    ProcessCreate:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {$ref: "#/components/schemas/ProcessName"}
+        sortOrder: {type: integer, format: int32, default: 0}
+    ProcessUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name: {$ref: "#/components/schemas/ProcessName"}
+        status: {$ref: "#/components/schemas/ProcessStatus"}
+        sortOrder: {type: integer, format: int32}
+    SubjectType:
+      type: string
+      enum: [group, realm_role, client_role, user]
+    Roles:
+      type: array
+      minItems: 1
+      uniqueItems: true
+      items: {$ref: "#/components/schemas/RoleKey"}
+    Binding:
+      type: object
+      required: [id, scopeType, scopeKey, subjectType, subject, subjectDisplay, roles, createdBy, createdAt, version]
+      properties:
+        id: {type: string}
+        scopeType: {type: string, enum: [workshop]}
+        scopeKey: {type: string, description: Workshop key.}
+        subjectType: {$ref: "#/components/schemas/SubjectType"}
+        subject: {type: string, description: "Full group path, realm role name, `<client>:<role>`, or user `sub`."}
+        subjectDisplay: {type: string, description: User name for `user` bindings; otherwise equal to `subject`.}
+        subjectProfile: {$ref: "#/components/schemas/NameProfile"}
+        roles:
+          type: array
+          description: In role table order.
+          items: {$ref: "#/components/schemas/RoleKey"}
+        createdBy: {$ref: "#/components/schemas/Actor"}
+        createdAt: {type: string, format: date-time}
+        version: {type: integer}
+    BindingPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/Binding"}
+        nextCursor: {type: string, description: Absent on the last page.}
+    BindingCreate:
+      type: object
+      additionalProperties: false
+      required: [subjectType, subject, roles]
+      properties:
+        subjectType: {$ref: "#/components/schemas/SubjectType"}
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 255
+          description: A `group` must start with `/`; a `client_role` is `<client>:<role>`; a `user` is the `sub` of a user who has signed in before.
+        roles: {$ref: "#/components/schemas/Roles"}
+    BindingUpdate:
+      type: object
+      additionalProperties: false
+      required: [roles]
+      properties:
+        roles: {$ref: "#/components/schemas/Roles"}
+    User:
+      type: object
+      required: [id, email, name]
+      properties:
+        id: {type: string, description: Token `sub`.}
+        email: {type: string}
+        name: {type: string}
+        profile: {$ref: "#/components/schemas/NameProfile"}
+    UserList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items: {$ref: "#/components/schemas/User"}
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: {$ref: "#/components/schemas/Error"}
+    FieldError:
+      type: object
+      required: [field, code, message]
+      properties:
+        field: {type: string, description: "JSON path of the field, or a header name such as `If-Match`."}
+        code:
+          type: string
+          description: "`required`, `invalid`, `too_long`, `too_short`, `out_of_range`, `surrounding_whitespace`, `not_found`, `duplicate` or `unknown_field`."
+        message: {type: string}
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: |
+            Machine-readable code in lower snake_case: `invalid_request`,
+            `unauthenticated`, `forbidden`, `missing_role`, `not_found`,
+            `method_not_allowed`, `version_conflict`, `payload_too_large`,
+            `if_match_required`, `internal_error`, `upstream_unavailable`.
+            Business: `process_exists`, `binding_exists`.
+        message: {type: string, description: English fallback text; never contains internal details.}
+        details:
+          type: object
+          additionalProperties: true
+          properties:
+            fields:
+              type: array
+              items: {$ref: "#/components/schemas/FieldError"}

@@ -1,0 +1,65 @@
+# Local run: a single-node MongoDB replica set plus the service. MongoDB has
+# no authentication and its port is not published; the service reaches it on
+# the compose network. Open a shell with `docker compose exec mongo mongosh`.
+#
+# Set OIDC_ISSUER and ADMIN_ROLES for your Keycloak realm before starting,
+# in the environment or in examples/.env, then run from this directory:
+#   cd examples
+#   OIDC_ISSUER=https://keycloak.example.com/realms/example ADMIN_ROLES=work-orders-admin \
+#     docker compose up --build
+#
+# Every variable in examples/.env (see .env.example for the list) is passed to
+# the service, except MONGO_URI, which always points at the mongo service
+# below. OIDC_AUDIENCE defaults to work-orders-api. Other variables set only
+# in the shell are not passed; put them in examples/.env.
+#
+# The API (8080) and the ops server (9090: /healthz, /readyz, /metrics) are
+# published on 127.0.0.1 only.
+#
+# Local changes go in examples/docker-compose.override.yml (git-ignored), which
+# docker compose merges in automatically when run from this directory. For
+# example, to reach MongoDB from the host at
+# mongodb://127.0.0.1:27017/?directConnection=true:
+#   services:
+#     mongo:
+#       ports:
+#         - "127.0.0.1:27017:27017"
+services:
+  mongo:
+    image: mongo:8
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]}).ok }"
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  work-orders:
+    build:
+      context: ..
+    depends_on:
+      mongo:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:9090:9090"
+    env_file:
+      - path: .env
+        required: false
+    # These win over examples/.env.
+    environment:
+      MONGO_URI: mongodb://mongo:27017/work-orders?replicaSet=rs0
+      OIDC_ISSUER: ${OIDC_ISSUER:?set OIDC_ISSUER}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-work-orders-api}
+      ADMIN_ROLES: ${ADMIN_ROLES:?set ADMIN_ROLES}
+
+volumes:
+  mongo-data:

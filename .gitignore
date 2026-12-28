@@ -1,0 +1,15 @@
+# Binaries
+/bin/
+/work-orders
+*.test
+*.out
+
+# Local configuration
+.env
+.env.local
+examples/docker-compose.override.yml
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
