@@ -24,6 +24,12 @@ const (
 	CollWorkshops = "workshops"
 	CollProcesses = "processes"
 	CollBindings  = "bindings"
+
+	CollOrders          = "orders"
+	CollWorkOrders      = "workOrders"
+	CollWorkOrderEvents = "workOrderEvents"
+	CollIntakeRequests  = "intakeRequests"
+	CollCounters        = "counters"
 )
 
 // Store is a handle on one MongoDB database.
@@ -62,6 +68,21 @@ func (s *Store) Processes() *mongo.Collection { return s.db.Collection(CollProce
 
 // Bindings returns the collection of role bindings.
 func (s *Store) Bindings() *mongo.Collection { return s.db.Collection(CollBindings) }
+
+// Orders returns the orders collection.
+func (s *Store) Orders() *mongo.Collection { return s.db.Collection(CollOrders) }
+
+// WorkOrders returns the work orders collection.
+func (s *Store) WorkOrders() *mongo.Collection { return s.db.Collection(CollWorkOrders) }
+
+// WorkOrderEvents returns the collection of work order history.
+func (s *Store) WorkOrderEvents() *mongo.Collection { return s.db.Collection(CollWorkOrderEvents) }
+
+// IntakeRequests returns the collection of received submissions.
+func (s *Store) IntakeRequests() *mongo.Collection { return s.db.Collection(CollIntakeRequests) }
+
+// Counters returns the collection of running numbers.
+func (s *Store) Counters() *mongo.Collection { return s.db.Collection(CollCounters) }
 
 // Ping checks that the primary is reachable.
 func (s *Store) Ping(ctx context.Context) error {

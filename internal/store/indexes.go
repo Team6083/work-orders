@@ -9,7 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-// EnsureIndexes creates every index the service requires. It is
+// EnsureIndexes creates every index the service requires, and the counters. It is
 // idempotent and safe to call on every start.
 func (s *Store) EnsureIndexes(ctx context.Context) error {
 	specs := []struct {
@@ -34,10 +34,40 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 		{s.Users(), []mongo.IndexModel{
 			{Keys: bson.D{{Key: "searchNames", Value: 1}}, Options: options.Index().SetName("searchNames")},
 		}},
+		{s.Orders(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "no", Value: 1}}, Options: options.Index().SetUnique(true).SetName("no_unique")},
+		}},
+		{s.WorkOrders(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "no", Value: 1}}, Options: options.Index().SetUnique(true).SetName("no_unique")},
+			{Keys: bson.D{{Key: "orderId", Value: 1}}, Options: options.Index().SetName("orderId")},
+			{Keys: bson.D{{Key: "workshopId", Value: 1}, {Key: "status", Value: 1}}, Options: options.Index().SetName("workshopId_status")},
+			{Keys: bson.D{{Key: "workshopId", Value: 1}, {Key: "processId", Value: 1}}, Options: options.Index().SetName("workshopId_processId")},
+			{Keys: bson.D{{Key: "source.projectKey", Value: 1}, {Key: "source.itemId", Value: 1}}, Options: options.Index().SetName("source_project_item")},
+			{Keys: bson.D{{Key: "requesterId", Value: 1}}, Options: options.Index().SetName("requesterId")},
+			{Keys: bson.D{{Key: "assigneeId", Value: 1}}, Options: options.Index().SetName("assigneeId")},
+			{Keys: bson.D{{Key: "dueSort", Value: 1}, {Key: "no", Value: 1}}, Options: options.Index().SetName("dueSort_no")},
+		}},
+		{s.WorkOrderEvents(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "workOrderId", Value: 1}, {Key: "seq", Value: 1}},
+				Options: options.Index().SetUnique(true).SetName("workOrderId_seq_unique")},
+		}},
+		{s.IntakeRequests(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "system", Value: 1}, {Key: "requestId", Value: 1}},
+				Options: options.Index().SetUnique(true).SetName("system_requestId_unique")},
+		}},
 	}
 	for _, sp := range specs {
 		if _, err := sp.coll.Indexes().CreateMany(ctx, sp.models); err != nil {
 			return fmt.Errorf("create indexes on %s: %w", sp.coll.Name(), err)
+		}
+	}
+	// The counters exist before the first transaction uses them: concurrent
+	// transactions cannot safely create the same document.
+	for _, id := range []string{CounterOrders, CounterWorkOrders} {
+		_, err := s.Counters().UpdateOne(ctx, bson.M{"_id": id},
+			bson.M{"$setOnInsert": bson.M{"seq": int64(0)}}, options.UpdateOne().SetUpsert(true))
+		if err != nil && !IsDuplicateKey(err) {
+			return fmt.Errorf("create the counter %s: %w", id, err)
 		}
 	}
 	return nil

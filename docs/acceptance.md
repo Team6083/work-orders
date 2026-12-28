@@ -53,10 +53,41 @@ request and response of the API tests is validated against `api/openapi.yaml`.
 | Changes need `workshop:manage_settings`; an unknown workshop is 404 first | `TestProcessPermissions` |
 | User search needs `work_orders:manage` or `workshop:manage_members` | `TestSearchUsers` (`internal/api/users_test.go`), `TestUsersSearch` (`internal/auth/users_test.go`) |
 
+## Submitting orders
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| One submission creates one order with one work order per item, in the order sent; the requester is the actor of the history | `TestIntake` (`internal/api/intake_test.go`) |
+| A repeated `requestId` returns the order and writes nothing, also when names, part data or the order of the items changed, or the chosen process was retired since; a changed title or quantity is 409 `request_conflict` | `TestIntake` |
+| Ten identical requests at once create one order | `TestIntakeConcurrentDuplicates` |
+| Only `INTAKE_ROLES` may submit; all field errors are reported and nothing is written; bad references are refused | `TestIntakeRejects`, `TestIntakeWithoutRoles` |
+| A requester who is unknown gets a snapshot, an existing one is not overwritten | `TestIntakeRequesterSnapshot` |
+| Anyone allowed can order by hand; several processes per order; progress follows the work orders | `TestManualOrder` (`internal/api/orders_test.go`) |
+| Field limits, fields only a manager may set, unknown workshop and process, retired process, no parts catalog | `TestManualOrderValidation` |
+| Concurrent orders get distinct numbers without gaps | `TestConcurrentOrdersGetDistinctNumbers`, `TestReserveNumbers` (`internal/store/orders_test.go`), `TestRunTxRetryingOutlastsConflicts` |
+| Order list filters and paging, open orders included | `TestListOrders` |
+| Renaming an order: permission, `If-Match`, no-op, audit record | `TestUpdateOrder` |
+
+## Work orders
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| Every action in every state by requester, manager, maker and others | `TestStatesAndPermissions` (`internal/api/workorders_test.go`) |
+| Return, change, resubmit, accept what was read, start, cancel; reasons; history content and paging; audit records | `TestWorkOrderLifecycle` |
+| Who may change which field when; no-op; stock text and keys; retired processes | `TestPatchWorkOrder` |
+| List filters, sorting by number and due date, paging, cursors | `TestListWorkOrders` |
+| Overdue changes at midnight in `TIMEZONE`; finished work is never overdue | `TestOverdueFollowsTheTimeZone` |
+| Count formulas and stock keys | `TestComputeCounts`, `TestStockKey` (`internal/store/orders_test.go`) |
+
+Production and inspection records, closing short, reopening, totals, batch
+changes, grouping, workload, a parts catalog and outsourcing are not
+implemented yet.
+
 ## Service
 
 | Behaviour | Tests (file) |
 | --- | --- |
+| `INTAKE_ROLES` and `TIMEZONE` defaults and refusals | `TestIntakeRolesAndTimezone` (`internal/config/config_test.go`) |
 | Configuration problems are reported together, the process exits 1, and passwords are masked | `TestAllErrorsCollected`, `TestMaskedAttrs` (`internal/config/config_test.go`), `TestInvalidConfigExitsOneNamingEveryProblem` (`cmd/work-orders/main_test.go`) |
 | Routes and OpenAPI operations match one to one | `TestOpenAPIMatchesRoutes` (`internal/api/contract_test.go`) |
 | Health, readiness, metrics and graceful shutdown | `internal/ops/ops_test.go` |

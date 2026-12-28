@@ -92,6 +92,24 @@ func TestAllErrorsCollected(t *testing.T) {
 	}
 }
 
+func TestIntakeRolesAndTimezone(t *testing.T) {
+	c, err := Load(env(valid()))
+	if err != nil || !c.IntakeRoles.Empty() || c.Location.String() != "Asia/Taipei" {
+		t.Fatalf("defaults: %v %+v", err, c)
+	}
+	m := valid()
+	m["INTAKE_ROLES"], m["TIMEZONE"] = "work-orders-api:intake", "Europe/Paris"
+	c, err = Load(env(m))
+	if err != nil || len(c.IntakeRoles.Client) != 1 || c.Location.String() != "Europe/Paris" {
+		t.Fatalf("overrides: %v %+v", err, c)
+	}
+	m["INTAKE_ROLES"], m["TIMEZONE"] = "x:", "Mars/Olympus"
+	_, err = Load(env(m))
+	if err == nil || !strings.Contains(err.Error(), "INTAKE_ROLES") || !strings.Contains(err.Error(), "TIMEZONE") {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestMongoURIValidation(t *testing.T) {
 	for _, uri := range []string{"http://x/db", "mongodb://host", "mongodb://host/"} {
 		m := valid()

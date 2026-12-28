@@ -1,0 +1,316 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/team6083/work-orders/internal/auth"
+	"github.com/team6083/work-orders/internal/authz"
+	"github.com/team6083/work-orders/internal/httpx"
+	"github.com/team6083/work-orders/internal/store"
+)
+
+func init() {
+	register(func(mux *httpx.Mux, a *App) {
+		base := apiPrefix + "/work-orders"
+		mux.HandleFunc("GET "+base, a.handle(a.listWorkOrders))
+		mux.HandleFunc("GET "+base+"/{id}", a.handle(a.getWorkOrder))
+		mux.HandleFunc("PATCH "+base+"/{id}", a.handle(a.updateWorkOrder))
+		mux.HandleFunc("GET "+base+"/{id}/events", a.handle(a.listWorkOrderEvents))
+	})
+}
+
+// workOrderAccess is a caller who may see one work order, and what else the
+// caller may do with it.
+type workOrderAccess struct {
+	Principal *auth.Principal
+	WorkOrder *store.WorkOrder
+	Grant     authz.Grant
+}
+
+func (w *workOrderAccess) requester() bool { return w.WorkOrder.RequesterID == w.Principal.Sub }
+
+func (w *workOrderAccess) manage() bool { return w.Grant.Has(authz.WorkOrdersManage) }
+
+// workOrderAccess authorizes r for the work order of the {id} path value: 401,
+// 403 missing_role, 404, then 403.
+func (a *App) workOrderAccess(r *http.Request) (*workOrderAccess, error) {
+	p, err := a.Authenticator.Authenticate(r)
+	if err != nil {
+		return nil, err
+	}
+	var wo store.WorkOrder
+	if err := a.Store.WorkOrders().FindOne(r.Context(), bson.M{"_id": r.PathValue("id")}).Decode(&wo); err != nil {
+		if isNoDocs(err) {
+			return nil, httpx.NotFound("Not found.")
+		}
+		return nil, err
+	}
+	g, err := a.Authorizer.Grant(r.Context(), p, wo.WorkshopID)
+	if err != nil {
+		return nil, err
+	}
+	if !g.Has(authz.WorkOrdersView) {
+		return nil, errForbidden()
+	}
+	return &workOrderAccess{Principal: p, WorkOrder: &wo, Grant: g}, nil
+}
+
+// writeWorkOrder sends one work order with its ETag.
+func (a *App) writeWorkOrder(ctx context.Context, w http.ResponseWriter, wo store.WorkOrder) error {
+	views, _, err := a.workOrderViews(ctx, []store.WorkOrder{wo}, nil)
+	if err != nil {
+		return err
+	}
+	writeVersioned(w, http.StatusOK, wo.Version, views[0])
+	return nil
+}
+
+func (a *App) getWorkOrder(w http.ResponseWriter, r *http.Request) error {
+	acc, err := a.workOrderAccess(r)
+	if err != nil {
+		return err
+	}
+	return a.writeWorkOrder(r.Context(), w, *acc.WorkOrder)
+}
+
+// Sort orders of the work order list.
+const (
+	sortNewest = "newest"
+	sortDue    = "due"
+)
+
+// workOrderCursor continues a work order list; it belongs to one sort order.
+type workOrderCursor struct {
+	Sort string `json:"sort"`
+	Due  string `json:"due,omitempty"`
+	No   int64  `json:"no"`
+}
+
+// workOrderFilter turns the query into the clauses the work orders must match.
+func (a *App) workOrderFilter(q url.Values, p *auth.Principal) (bson.A, *httpx.APIError) {
+	and := bson.A{}
+	var fe httpx.FieldErrors
+	eq := func(field string, v any) { and = append(and, bson.M{field: v}) }
+	// Plain values: the parameter and the field it must equal.
+	for _, f := range [][2]string{
+		{"orderId", "orderId"}, {"machine", "machine"},
+		{"projectKey", "source.projectKey"}, {"itemId", "source.itemId"},
+	} {
+		if q.Has(f[0]) {
+			eq(f[1], q.Get(f[0]))
+		}
+	}
+	// Enumerations.
+	for _, f := range []struct {
+		param, field string
+		allowed      []string
+	}{
+		{"priority", "priority", []string{store.PriorityLow, store.PriorityNormal, store.PriorityHigh}},
+		{"fulfillment", "fulfillment", []string{store.FulfillmentInHouse, store.FulfillmentOutsourced}},
+		{"system", "source.system", []string{store.SystemPartNumbers, store.SystemManual}},
+	} {
+		if q.Has(f.param) {
+			fe.Add(enumError(f.param, q.Get(f.param), f.allowed...))
+			eq(f.field, q.Get(f.param))
+		}
+	}
+	if q.Has("status") {
+		statuses := strings.Split(q.Get("status"), ",")
+		for _, s := range statuses {
+			if e := enumError("status", s, store.Statuses()...); e != nil {
+				fe.Add(e)
+				break
+			}
+		}
+		eq("status", bson.M{"$in": statuses})
+	}
+	if q.Has("requester") {
+		eq("requesterId", personFilter(q.Get("requester"), p))
+	}
+	if q.Has("assignee") {
+		if v := q.Get("assignee"); v == "none" {
+			eq("assigneeId", nil)
+		} else {
+			eq("assigneeId", personFilter(v, p))
+		}
+	}
+	if q.Has("processId") {
+		if v := q.Get("processId"); v == "none" {
+			eq("processId", nil)
+		} else {
+			eq("processId", v)
+		}
+	}
+	if q.Has("stockKey") {
+		if v := q.Get("stockKey"); v == "none" {
+			eq("stockKey", "")
+		} else {
+			eq("stockKey", v)
+		}
+	}
+	if q.Has("overdue") {
+		if q.Get("overdue") != "true" {
+			fe.Add(fieldErr("overdue", httpx.FieldInvalid, "Only true is supported."))
+		}
+		eq("status", bson.M{"$in": store.UnfinishedStatuses()})
+		// A comparison with a string never matches a null due date.
+		eq("dueDate", bson.M{"$lt": a.today()})
+	}
+	if q.Has("dueBefore") {
+		v := q.Get("dueBefore")
+		fe.Add(dateError("dueBefore", &v))
+		eq("dueDate", bson.M{"$lte": v})
+	}
+	return and, fe.Err()
+}
+
+func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
+	p, err := a.authenticateFor(r, authz.WorkOrdersView)
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	page, aerr := httpx.ParsePage(r, maxPageLimit)
+	if aerr != nil {
+		return aerr
+	}
+	q := r.URL.Query()
+	order := sortNewest
+	if q.Has("sort") {
+		order = q.Get("sort")
+	}
+	if e := enumError("sort", order, sortNewest, sortDue); e != nil {
+		return httpx.InvalidRequest("Invalid request.", *e)
+	}
+	and, aerr := a.workOrderFilter(q, p)
+	if aerr != nil {
+		return aerr
+	}
+	var c workOrderCursor
+	ok, aerr := httpx.DecodeCursor(page.Cursor, &c)
+	if aerr != nil {
+		return aerr
+	}
+	if ok && c.Sort != order {
+		return httpx.InvalidField("cursor", httpx.FieldInvalid, "cursor belongs to another sort order.")
+	}
+	var by bson.D
+	switch order {
+	case sortNewest:
+		by = bson.D{{Key: "no", Value: -1}}
+		if ok {
+			and = append(and, bson.M{"no": bson.M{"$lt": c.No}})
+		}
+	case sortDue:
+		by = bson.D{{Key: "dueSort", Value: 1}, {Key: "no", Value: 1}}
+		if ok {
+			and = append(and, bson.M{"$or": bson.A{
+				bson.M{"dueSort": bson.M{"$gt": c.Due}},
+				bson.M{"dueSort": c.Due, "no": bson.M{"$gt": c.No}},
+			}})
+		}
+	}
+	filter := bson.M{}
+	if len(and) > 0 {
+		filter["$and"] = and
+	}
+	cur, err := a.Store.WorkOrders().Find(ctx, filter, options.Find().SetSort(by).SetLimit(int64(page.Limit+1)))
+	if err != nil {
+		return err
+	}
+	var wos []store.WorkOrder
+	if err := cur.All(ctx, &wos); err != nil {
+		return err
+	}
+	next := ""
+	if len(wos) > page.Limit {
+		wos = wos[:page.Limit]
+		last := wos[len(wos)-1]
+		c = workOrderCursor{Sort: order, No: last.No}
+		if order == sortDue {
+			c.Due = last.DueSort
+		}
+		next = httpx.EncodeCursor(c)
+	}
+	views, _, err := a.workOrderViews(ctx, wos, nil)
+	if err != nil {
+		return err
+	}
+	httpx.WriteJSON(w, http.StatusOK, httpx.NewPaged(views, next))
+	return nil
+}
+
+type eventView struct {
+	ID          string         `json:"id"`
+	WorkOrderID string         `json:"workOrderId"`
+	Action      string         `json:"action"`
+	ObjectType  string         `json:"objectType"`
+	ObjectID    string         `json:"objectId"`
+	At          time.Time      `json:"at"`
+	Actor       actorView      `json:"actor"`
+	Changes     []store.Change `json:"changes"`
+	Reason      *string        `json:"reason"`
+	Automatic   bool           `json:"automatic"`
+}
+
+// eventCursor continues a history, newest first.
+type eventCursor struct {
+	Before int64 `json:"before"`
+}
+
+func (a *App) listWorkOrderEvents(w http.ResponseWriter, r *http.Request) error {
+	acc, err := a.workOrderAccess(r)
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	page, aerr := httpx.ParsePage(r, maxPageLimit)
+	if aerr != nil {
+		return aerr
+	}
+	filter := bson.M{"workOrderId": acc.WorkOrder.ID}
+	var c eventCursor
+	ok, aerr := httpx.DecodeCursor(page.Cursor, &c)
+	if aerr != nil {
+		return aerr
+	}
+	if ok {
+		filter["seq"] = bson.M{"$lt": c.Before}
+	}
+	cur, err := a.Store.WorkOrderEvents().Find(ctx, filter,
+		options.Find().SetSort(bson.D{{Key: "seq", Value: -1}}).SetLimit(int64(page.Limit+1)))
+	if err != nil {
+		return err
+	}
+	var events []store.WorkOrderEvent
+	if err := cur.All(ctx, &events); err != nil {
+		return err
+	}
+	next := ""
+	if len(events) > page.Limit {
+		events = events[:page.Limit]
+		next = httpx.EncodeCursor(eventCursor{Before: events[len(events)-1].Seq})
+	}
+	ids := make([]string, len(events))
+	for i, e := range events {
+		ids[i] = e.Actor
+	}
+	us := a.usersByID(ctx, ids...)
+	out := make([]eventView, len(events))
+	for i, e := range events {
+		out[i] = eventView{
+			ID: e.ID, WorkOrderID: e.WorkOrderID, Action: e.Action, ObjectType: e.ObjectType, ObjectID: e.ObjectID,
+			At: e.At.UTC(), Actor: us.actor(e.Actor), Changes: e.Changes, Reason: e.Reason,
+			Automatic: e.Automatic,
+		}
+	}
+	httpx.WriteJSON(w, http.StatusOK, httpx.NewPaged(out, next))
+	return nil
+}

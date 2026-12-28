@@ -44,6 +44,10 @@ func run() error {
 	attrs := append([]slog.Attr{slog.String("version", version), slog.String("commit", commit)}, cfg.Attrs()...)
 	logger.LogAttrs(context.Background(), slog.LevelInfo, "starting", attrs...)
 
+	if cfg.IntakeRoles.Empty() {
+		logger.Warn("INTAKE_ROLES is not set: no system may submit orders")
+	}
+
 	startCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	st, err := store.Connect(startCtx, cfg.MongoURI, cfg.MongoDatabase)

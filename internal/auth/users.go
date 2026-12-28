@@ -34,6 +34,13 @@ var nameClaims = []string{
 	"name", "given_name", "family_name", "middle_name", "nickname", "name_preference", "name_order_preference",
 }
 
+// IsNameClaim reports whether claim is part of a name profile, and MaxNameClaim
+// is how long its value may be.
+func IsNameClaim(claim string) bool { return slices.Contains(nameClaims, claim) }
+
+// MaxNameClaim is the longest name claim kept, in characters.
+const MaxNameClaim = maxNameClaim
+
 // nameProfile picks the name claims out of a token. A claim that is not a
 // string, is empty or is too long is left out. The result is nil if none remains.
 func nameProfile(claims map[string]any) store.NameProfile {
@@ -154,6 +161,13 @@ func (u *Users) replaceOlder(ctx context.Context, p *Principal) error {
 	// concurrent request has just inserted it, possibly from an older one.
 	_, err = u.coll.UpdateOne(ctx, filter, update)
 	return err
+}
+
+// AddMissing records a person another system told about, unless there is a
+// snapshot already. The snapshot has no "iat", so the person's own token
+// replaces it.
+func (u *Users) AddMissing(ctx context.Context, sub, name string, profile store.NameProfile) error {
+	return u.insertMissing(ctx, &Principal{Sub: sub, Name: name, Profile: profile})
 }
 
 // Get returns the user with the given sub, or ErrUserNotFound.

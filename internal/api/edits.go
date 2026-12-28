@@ -1,0 +1,277 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	"github.com/team6083/work-orders/internal/auth"
+	"github.com/team6083/work-orders/internal/httpx"
+	"github.com/team6083/work-orders/internal/store"
+)
+
+// managedFields can be set while accepting a work order and by PATCH.
+type managedFields struct {
+	ProcessID   optional[string] `json:"processId"`
+	StockPartID optional[string] `json:"stockPartId"`
+	StockSpec   optional[string] `json:"stockSpec"`
+	StockSource optional[string] `json:"stockSource"`
+	Machine     optional[string] `json:"machine"`
+	Fulfillment optional[string] `json:"fulfillment"`
+	AssigneeID  optional[string] `json:"assigneeId"`
+	Priority    optional[string] `json:"priority"`
+}
+
+type workOrderPatch struct {
+	Quantity optional[int]        `json:"quantity"`
+	DueDate  optional[string]     `json:"dueDate"`
+	Note     optional[string]     `json:"note"`
+	Part     optional[manualPart] `json:"part"`
+	managedFields
+}
+
+// managerOnly reports whether the patch has a field only a manager may set.
+func (p *workOrderPatch) managerOnly() bool {
+	return p.Machine.Set || p.Fulfillment.Set || p.AssigneeID.Set || p.Priority.Set
+}
+
+// editable reports whether every field of the patch may be changed in the
+// state of wo by the caller, who is its requester or a manager.
+func (p *workOrderPatch) editable(wo *store.WorkOrder, manage bool) bool {
+	submitted, returned := wo.Status == store.StatusSubmitted, wo.Status == store.StatusReturned
+	accepted, started := wo.Status == store.StatusAccepted, wo.Status == store.StatusInProgress
+	request := submitted || returned
+	production := request || manage && (accepted || started)
+	rules := []struct{ set, ok bool }{
+		{p.Quantity.Set || p.DueDate.Set || p.Note.Set, request},
+		{p.Part.Set, request && wo.Source.System == store.SystemManual},
+		{p.ProcessID.Set || p.StockPartID.Set || p.StockSpec.Set || p.StockSource.Set, production},
+		{p.Machine.Set, submitted || accepted || started},
+		{p.Fulfillment.Set, submitted || accepted},
+		{p.AssigneeID.Set || p.Priority.Set, submitted || accepted || started},
+	}
+	for _, r := range rules {
+		if r.set && !r.ok {
+			return false
+		}
+	}
+	return true
+}
+
+// checkText checks a text field that may be empty but not null.
+func checkText(fe *httpx.FieldErrors, field string, o optional[string], check func(field, value string) *httpx.FieldError) {
+	switch {
+	case !o.Set:
+	case o.Value == nil:
+		fe.Add(nullError(field))
+	default:
+		fe.Add(check(field, *o.Value))
+	}
+}
+
+func shortName(max int) func(string, string) *httpx.FieldError {
+	return func(field, value string) *httpx.FieldError { return httpx.CheckName(field, value, 0, max) }
+}
+
+func oneOf(allowed ...string) func(string, string) *httpx.FieldError {
+	return func(field, value string) *httpx.FieldError { return enumError(field, value, allowed...) }
+}
+
+// checkPatch validates the values of a patch of wo. It returns the newly chosen
+// process, nil when the patch chooses none.
+func (a *App) checkPatch(ctx context.Context, wo *store.WorkOrder, p *workOrderPatch) (*store.Process, error) {
+	var fe httpx.FieldErrors
+	if p.Quantity.Set {
+		if p.Quantity.Value == nil {
+			fe.Add(nullError("quantity"))
+		} else {
+			fe.Add(quantityError("quantity", p.Quantity.Value))
+		}
+	}
+	fe.Add(dateError("dueDate", p.DueDate.Value))
+	checkText(&fe, "note", p.Note, func(f, v string) *httpx.FieldError { return maxLength(f, v, maxNote) })
+	if p.Part.Set {
+		if p.Part.Value == nil {
+			fe.Add(nullError("part"))
+		} else {
+			p.Part.Value.check(&fe, "part.")
+		}
+	}
+	var process *store.Process
+	if id := p.ProcessID.Value; id != nil && !eqPtr(id, wo.ProcessID) {
+		found, err := a.findProcess(ctx, wo.WorkshopID, *id)
+		if err != nil {
+			return nil, err
+		}
+		if process = found; found == nil {
+			fe.Add(notFoundError("processId", "No such process."))
+		}
+	}
+	if id := p.StockPartID.Value; id != nil && *id == "" {
+		fe.Add(fieldErr("stockPartId", httpx.FieldInvalid, "Must be an id or null."))
+	}
+	checkText(&fe, "stockSpec", p.StockSpec, shortName(maxStockSpec))
+	if p.StockPartID.Value != nil && p.StockSpec.Value != nil && *p.StockSpec.Value != "" {
+		fe.Add(fieldErr("stockSpec", httpx.FieldInvalid, "Send either stockPartId or stockSpec, not both."))
+	}
+	checkText(&fe, "stockSource", p.StockSource, shortName(maxStockSource))
+	checkText(&fe, "machine", p.Machine, shortName(maxMachine))
+	checkText(&fe, "fulfillment", p.Fulfillment, oneOf(store.FulfillmentInHouse, store.FulfillmentOutsourced))
+	checkText(&fe, "priority", p.Priority, oneOf(store.PriorityLow, store.PriorityNormal, store.PriorityHigh))
+	if id := p.AssigneeID.Value; id != nil {
+		_, err := a.users.Get(ctx, *id)
+		switch {
+		case errors.Is(err, auth.ErrUserNotFound):
+			fe.Add(notFoundError("assigneeId", "No user with this sub is known."))
+		case err != nil:
+			return nil, err
+		}
+	}
+	if aerr := fe.Err(); aerr != nil {
+		return nil, aerr
+	}
+	return process, nil
+}
+
+// patchConflict is what still forbids a valid patch of an editable work order.
+// process is what checkPatch returned.
+func patchConflict(wo *store.WorkOrder, p *workOrderPatch, process *store.Process) *httpx.APIError {
+	if p.ProcessID.Set && p.ProcessID.Value == nil && wo.Status == store.StatusInProgress {
+		return httpx.Conflict("process_required", "Work in progress needs a process.")
+	}
+	if process != nil && process.Status == store.ProcessRetired {
+		return errProcessUnavailable([]map[string]any{{"id": wo.ID}})
+	}
+	if id := p.StockPartID.Value; id != nil && !eqPtr(id, wo.StockPartID) {
+		return errStockCatalog()
+	}
+	return nil
+}
+
+// apply returns wo with the patch applied, and what differs.
+func (p *workOrderPatch) apply(wo store.WorkOrder) (store.WorkOrder, []store.Change) {
+	var changes []store.Change
+	changed := func(field string, from, to any) {
+		changes = append(changes, store.Change{Field: field, From: from, To: to})
+	}
+	text := func(field string, o optional[string], dst *string) {
+		if o.Set && *o.Value != *dst {
+			changed(field, *dst, *o.Value)
+			*dst = *o.Value
+		}
+	}
+	pointer := func(field string, to *string, dst **string) {
+		if !eqPtr(to, *dst) {
+			changed(field, value(*dst), value(to))
+			*dst = to
+		}
+	}
+	if q := p.Quantity.Value; q != nil && *q != wo.Quantity {
+		changed("quantity", wo.Quantity, *q)
+		wo.Quantity = *q
+		c := wo.Counts
+		wo.Counts = store.ComputeCounts(*q, c.Produced, c.Passed, c.Rework, c.Scrapped)
+	}
+	if p.DueDate.Set {
+		pointer("dueDate", p.DueDate.Value, &wo.DueDate)
+		wo.DueSort = store.DueSort(wo.DueDate)
+	}
+	text("note", p.Note, &wo.Note)
+	if part := p.Part.Value; part != nil {
+		for _, f := range []struct {
+			name string
+			to   string
+			dst  *string
+		}{
+			{"part.partNumber", part.PartNumber, &wo.Part.PartNumber},
+			{"part.name", part.Name, &wo.Part.Name},
+			{"part.revision", part.Revision, &wo.Part.Revision},
+			{"part.material", part.Material, &wo.Part.Material},
+			{"part.fileLocation", part.FileLocation, &wo.Part.FileLocation},
+		} {
+			text(f.name, optional[string]{Set: true, Value: &f.to}, f.dst)
+		}
+	}
+	if p.ProcessID.Set {
+		pointer("processId", p.ProcessID.Value, &wo.ProcessID)
+	}
+
+	partID, spec := wo.StockPartID, wo.StockSpec
+	if p.StockPartID.Set && p.StockPartID.Value == nil {
+		partID, spec = nil, ""
+	}
+	// A new stock part has been refused already; the chosen one keeps its name.
+	if p.StockSpec.Set && p.StockPartID.Value == nil {
+		partID, spec = nil, *p.StockSpec.Value
+	}
+	pointer("stockPartId", partID, &wo.StockPartID)
+	text("stockSpec", optional[string]{Set: true, Value: &spec}, &wo.StockSpec)
+	wo.StockKey = store.StockKey(wo.StockPartID, wo.StockSpec)
+
+	text("stockSource", p.StockSource, &wo.StockSource)
+	text("machine", p.Machine, &wo.Machine)
+	text("fulfillment", p.Fulfillment, &wo.Fulfillment)
+	if p.AssigneeID.Set {
+		pointer("assigneeId", p.AssigneeID.Value, &wo.AssigneeID)
+	}
+	text("priority", p.Priority, &wo.Priority)
+	return wo, changes
+}
+
+// saveChange writes next, the new content of a work order, and one event of the
+// caller in one transaction. It returns the work order as stored.
+func (a *App) saveChange(ctx context.Context, p *auth.Principal, next store.WorkOrder, action string,
+	changes []store.Change, reason *string,
+) (store.WorkOrder, error) {
+	next.UpdatedAt = now()
+	var saved store.WorkOrder
+	err := a.Store.RunTx(ctx, func(ctx context.Context) error {
+		var err error
+		saved, err = a.Store.SaveWorkOrder(ctx, next, store.WorkOrderEvent{
+			Actor: p.Sub, Action: action, ObjectType: store.ObjectWorkOrder, ObjectID: next.ID,
+			Changes: changes, Reason: reason,
+		})
+		return err
+	})
+	return saved, err
+}
+
+func (a *App) updateWorkOrder(w http.ResponseWriter, r *http.Request) error {
+	acc, err := a.workOrderAccess(r)
+	if err != nil {
+		return err
+	}
+	if !acc.requester() && !acc.manage() {
+		return errForbidden()
+	}
+	var in workOrderPatch
+	if aerr := httpx.DecodeJSON(w, r, &in); aerr != nil {
+		return aerr
+	}
+	if !acc.manage() && in.managerOnly() {
+		return errForbidden()
+	}
+	ctx, wo := r.Context(), acc.WorkOrder
+	if aerr := httpx.CheckIfMatch(r, wo.Version); aerr != nil {
+		return aerr
+	}
+	process, err := a.checkPatch(ctx, wo, &in)
+	if err != nil {
+		return err
+	}
+	if !in.editable(wo, acc.manage()) {
+		return errInvalidTransition()
+	}
+	if aerr := patchConflict(wo, &in, process); aerr != nil {
+		return aerr
+	}
+	next, changes := in.apply(*wo)
+	if len(changes) == 0 {
+		return a.writeWorkOrder(ctx, w, *wo)
+	}
+	saved, err := a.saveChange(ctx, acc.Principal, next, store.ActionUpdate, changes, nil)
+	if err != nil {
+		return err
+	}
+	return a.writeWorkOrder(ctx, w, saved)
+}

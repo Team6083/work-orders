@@ -9,6 +9,7 @@ package api
 import (
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/team6083/work-orders/internal/audit"
 	"github.com/team6083/work-orders/internal/auth"
@@ -39,6 +40,8 @@ type Deps struct {
 	Authorizer    authz.Authorizer
 	Version       string
 	Commit        string
+	// Clock tells the time that decides what is overdue; nil means time.Now.
+	Clock func() time.Time
 }
 
 type registrar func(mux *httpx.Mux, a *App)

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // the runtime image may carry no time zone database
 )
 
 // Config is the validated, effective configuration.
@@ -31,6 +32,12 @@ type Config struct {
 	// AllowedRoles is nil when ALLOWED_ROLES is unset (no restriction).
 	AllowedRoles *RoleList
 	AdminRoles   RoleList
+	// IntakeRoles are the roles of systems that may submit orders; empty when
+	// INTAKE_ROLES is unset, and then none may.
+	IntakeRoles RoleList
+
+	// Location is the TIMEZONE that decides what day it is.
+	Location *time.Location
 
 	CORSAllowedOrigins []string
 }
@@ -113,6 +120,20 @@ func Load(getenv func(string) string) (*Config, error) {
 		}
 	}
 
+	if v := l.str("INTAKE_ROLES", ""); v != "" {
+		rl, err := ParseRoleList(v)
+		if err != nil {
+			l.fail("INTAKE_ROLES: %v", err)
+		}
+		c.IntakeRoles = rl
+	}
+	zone := l.str("TIMEZONE", "Asia/Taipei")
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		l.fail("TIMEZONE must be a time zone name such as Asia/Taipei (got %q)", zone)
+	}
+	c.Location = loc
+
 	for _, o := range splitList(l.str("CORS_ALLOWED_ORIGINS", "")) {
 		if err := validateOrigin(o); err != nil {
 			l.fail("CORS_ALLOWED_ORIGINS: %v", err)
@@ -150,6 +171,8 @@ func (c *Config) Attrs() []slog.Attr {
 		slog.String("OIDC_GROUPS_CLAIM", c.OIDCGroupsClaim),
 		slog.String("ALLOWED_ROLES", roles(c.AllowedRoles)),
 		slog.String("ADMIN_ROLES", c.AdminRoles.String()),
+		slog.String("INTAKE_ROLES", c.IntakeRoles.String()),
+		slog.String("TIMEZONE", c.Location.String()),
 		slog.String("CORS_ALLOWED_ORIGINS", strings.Join(c.CORSAllowedOrigins, ",")),
 	}
 }

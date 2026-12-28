@@ -73,6 +73,23 @@ it; bindings created through the API always use full paths.
 A service account that calls this API is a caller like any other: when
 `ALLOWED_ROLES` is set, give it one of those roles too.
 
+## Systems that submit orders
+
+Another system submits orders with `POST /api/v1/intake/work-orders` as itself,
+with a token from the client credentials grant:
+
+1. Use a confidential client of that system with service accounts enabled.
+2. Add an audience mapper for `work-orders-api` to its dedicated scope.
+3. Create a role for submitting, for example the client role `intake` of
+   `work-orders-api`, assign it to the service account, and set
+   `INTAKE_ROLES=work-orders-api:intake`. With full scope off, also add the role
+   to the client's scope.
+4. When `ALLOWED_ROLES` is set, assign the service account one of those roles
+   too; without it every call is 403 `missing_role`.
+
+The sending system is trusted to name the requester and to have checked that
+person's permissions.
+
 ## Token lifetimes and sessions
 
 * Access token lifespan: 5 minutes.

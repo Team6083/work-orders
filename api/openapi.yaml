@@ -19,9 +19,11 @@ info:
       and a server admin holds every scope on every workshop.
     * Checks run in this order: 401, 403 `missing_role`, 404 unknown workshop,
       403 `forbidden`, 404 unknown sub-resource (also one of another workshop),
-      `If-Match`, body validation, 409.
-    * Processes and bindings are versioned. Creates and updates return a strong
-      `ETag` (for example `"3"`); `PATCH` and `DELETE` must send `If-Match`. A
+      `If-Match`, body validation, 409. Orders and work orders are 404 before
+      403.
+    * Processes, bindings, orders and work orders are versioned. Creates, reads
+      of one order or work order and updates return a strong `ETag` (for example
+      `"3"`); `PATCH`, `DELETE` and work order actions must send `If-Match`. A
       missing header or `*` returns 428 `if_match_required`; a stale or weak tag
       returns 412 `version_conflict`; a malformed header returns 400
       `invalid_request` with `details.fields[].field` set to `If-Match`.
@@ -46,6 +48,12 @@ tags:
     description: Roles given to groups, roles and users on a workshop.
   - name: Users
     description: Users who have signed in.
+  - name: Intake
+    description: Orders submitted by other systems.
+  - name: Orders
+    description: Batches of work orders submitted together.
+  - name: Work orders
+    description: One thing to make, from submission to the end of work.
 security:
   - bearerAuth: []
 paths:
@@ -361,6 +369,583 @@ paths:
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /intake/work-orders:
+    post:
+      tags: [Intake]
+      operationId: submitIntake
+      summary: Submit an order on behalf of a user (systems in `INTAKE_ROLES`)
+      description: |
+        Only a token with a role of `INTAKE_ROLES` is accepted; bindings and being a
+        server admin do not count. When `INTAKE_ROLES` is unset every caller gets 403.
+
+        Creates one order with one work order per item, numbered in the order sent, or
+        nothing at all. The requester is the one the sending system names; that person
+        is the actor of the history, and is recorded as a user when not yet known.
+
+        `requestId` makes retries safe. A repeat of the same `system` and `requestId`
+        with the same user-entered content returns 200 with the order as it is now and
+        writes nothing. User-entered content is `requester.id`, `workshop`, `title`,
+        `projectKey`, `bomReleaseNo` and, of each item, `itemId`, `quantity`,
+        `dueDate`, `note`, `processId`, `stockPartId`, `stockSpec` and `stockSource`,
+        with omitted fields taken as their defaults and in any order of the items.
+        Names, profile and part data are not compared, and the first ones are kept.
+        Different content is 409 `request_conflict`.
+
+        Checks: permission and format, then `requestId`, then the workshop (400), the
+        processes (400 `not_found`, then 409 `process_unavailable` with
+        `details.items` of `{index, itemId}`) and stock parts (503, as no parts catalog
+        is connected). 503 is also the answer when concurrent writes kept the order
+        from being stored; retry with the same `requestId`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/IntakeRequest"}
+      responses:
+        "200":
+          description: The order of an earlier request with this `requestId`.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "201":
+          description: Created.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            Location: {$ref: "#/components/headers/Location"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`request_conflict` or `process_unavailable`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /orders:
+    get:
+      tags: [Orders]
+      operationId: listOrders
+      summary: List orders, newest first (`work_orders:view`)
+      description: |
+        By `no` from new to old. `progress` counts the work orders of each order.
+      parameters:
+        - {name: requester, in: query, required: false, description: "Only orders of this user id, or `me`.", schema: {type: string}}
+        - {name: projectKey, in: query, required: false, description: "Only orders of this project.", schema: {type: string}}
+        - {name: open, in: query, required: false, description: "Only orders with a work order that is not completed or cancelled.", schema: {type: string, enum: ["true"]}}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of orders. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OrderPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    post:
+      tags: [Orders]
+      operationId: createOrder
+      summary: Order by hand (`work_orders:create`)
+      description: |
+        Creates one order with one work order per item, numbered in the order sent, or
+        nothing at all. The caller is the requester. Fields only a manager may set are
+        rejected as `unknown_field`. All field errors are reported at once, with paths
+        such as `items[2].quantity`.
+
+        A `processId` must name a process of the workshop (400 `not_found`); a retired
+        one is 409 `process_unavailable`, with `details.items` of `{index}`. A
+        `stockPartId` is 503 `upstream_unavailable`, as no parts catalog is connected;
+        describe the stock in `stockSpec`. 503 is also the answer when concurrent
+        writes kept the order from being stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OrderCreate"}
+      responses:
+        "201":
+          description: Created.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            Location: {$ref: "#/components/headers/Location"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`process_unavailable`: an item chooses a retired process."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /orders/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    get:
+      tags: [Orders]
+      operationId: getOrder
+      summary: One order with its work orders (`work_orders:view`)
+      description: |
+        `workOrders` holds all of them, by `no` from low to high.
+      responses:
+        "200":
+          description: The order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    patch:
+      tags: [Orders]
+      operationId: updateOrder
+      summary: Rename an order (its requester or `work_orders:manage`)
+      description: |
+        Only the title can change. A change writes the audit record `order_update`.
+        The `ETag` is that of the order itself; changes of its work orders do not alter
+        it.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OrderUpdate"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Order"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders:
+    get:
+      tags: [Work orders]
+      operationId: listWorkOrders
+      summary: List work orders (`work_orders:view`)
+      description: |
+        All filters must hold. A cursor belongs to the sort order it came from; using
+        it with another one is 400.
+
+        * `newest` (default): by `no`, from high to low.
+        * `due`: by `dueDate`, early first and without a date last, then by `no`.
+
+        A work order is overdue when it is not completed or cancelled and its
+        `dueDate` is before today in the configured `TIMEZONE`.
+      parameters:
+        - {name: status, in: query, required: false, description: "One or more statuses, comma separated.", style: form, explode: false, schema: {type: array, items: {$ref: "#/components/schemas/WorkOrderStatus"}}}
+        - {name: requester, in: query, required: false, description: "A user id, or `me`.", schema: {type: string}}
+        - {name: assignee, in: query, required: false, description: "A user id, `me`, or `none` for unassigned.", schema: {type: string}}
+        - {name: priority, in: query, required: false, description: "Priority.", schema: {$ref: "#/components/schemas/Priority"}}
+        - {name: overdue, in: query, required: false, description: "Only overdue work orders.", schema: {type: string, enum: ["true"]}}
+        - {name: dueBefore, in: query, required: false, description: "Due on this date or earlier.", schema: {type: string, format: date}}
+        - {name: orderId, in: query, required: false, description: "Work orders of this order.", schema: {type: string}}
+        - {name: processId, in: query, required: false, description: "A process id, or `none`.", schema: {type: string}}
+        - {name: stockKey, in: query, required: false, description: "A `stockKey`, or `none` for no stock.", schema: {type: string}}
+        - {name: machine, in: query, required: false, description: "Exact machine text.", schema: {type: string}}
+        - {name: fulfillment, in: query, required: false, description: "Made in house or outsourced.", schema: {$ref: "#/components/schemas/Fulfillment"}}
+        - {name: system, in: query, required: false, description: "Where the order came from.", schema: {$ref: "#/components/schemas/SourceSystem"}}
+        - {name: projectKey, in: query, required: false, description: "Project of the sending system.", schema: {type: string}}
+        - {name: itemId, in: query, required: false, description: "Item of the sending system.", schema: {type: string}}
+        - {name: sort, in: query, required: false, description: "Sort order.", schema: {type: string, enum: [newest, due], default: newest}}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of work orders. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrderPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    get:
+      tags: [Work orders]
+      operationId: getWorkOrder
+      summary: One work order (`work_orders:view`)
+      description: |
+        Returns the `ETag` that `PATCH` and the actions need.
+      responses:
+        "200":
+          description: The work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    patch:
+      tags: [Work orders]
+      operationId: updateWorkOrder
+      summary: Change a work order
+      description: |
+        Only the requester and callers with `work_orders:manage` may change it.
+        `machine`, `fulfillment`, `assigneeId` and `priority` need
+        `work_orders:manage` (403). Who may change what, and when:
+
+        | Fields | Who | Statuses |
+        | --- | --- | --- |
+        | `quantity`, `dueDate`, `note` | requester or manager | submitted, returned |
+        | `part` (orders entered by hand only) | requester or manager | submitted, returned |
+        | `processId`, `stockPartId`, `stockSpec`, `stockSource` | requester | submitted, returned |
+        | the same | manager | submitted, returned, accepted, in_progress |
+        | `machine` | manager | submitted, accepted, in_progress |
+        | `fulfillment` | manager | submitted, accepted |
+        | `assigneeId`, `priority` | manager | submitted, accepted, in_progress |
+
+        Sending a field that cannot change in the current status is 409
+        `invalid_transition`. `part` replaces the whole part. `assigneeId`, `dueDate`,
+        `processId` and `stockPartId` accept null. Sending `stockSpec` clears
+        `stockPartId`; `stockPartId` null clears both; a `stockPartId` together with a
+        non-empty `stockSpec` is 400. Sending the current retired process or current
+        stock part again is no change. A new retired process is 409
+        `process_unavailable` (`details.items` of `{id}`), removing the process of work
+        in progress is 409 `process_required`, and a new `stockPartId` is 503
+        `upstream_unavailable`, as no parts catalog is connected.
+
+        A request that changes nothing is not written, adds no history and returns 200
+        with the unchanged `ETag`. Checks run in this order: 401, 403, 404, 403,
+        `If-Match`, field values (400), 409; malformed JSON and unknown fields are
+        reported before `If-Match`, as permission depends on the fields sent.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkOrderPatch"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`, `process_required` or `process_unavailable`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/accept:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: acceptWorkOrder
+      summary: Accept a submitted work order (`work_orders:manage`)
+      description: |
+        From `submitted` to `accepted`. The fields a manager may set can be set along
+        the way, with the same rules as `PATCH`; the body may be left out. Writes the
+        audit record `work_order_accept`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/WorkOrderAccept"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition` or `process_unavailable`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/return:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: returnWorkOrder
+      summary: Send a work order back to its requester (`work_orders:manage`)
+      description: |
+        From `submitted` or `accepted` to `returned`. The reason becomes `statusReason`.
+        Writes the audit record `work_order_return`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReturnRequest"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/resubmit:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: resubmitWorkOrder
+      summary: Submit a returned work order again (requester or `work_orders:manage`)
+      description: |
+        From `returned` to `submitted`. `statusReason` is cleared. No body.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/start:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: startWorkOrder
+      summary: Start work (`work_orders:produce`)
+      description: |
+        From `accepted` to `in_progress`. A caller starting unassigned work becomes its
+        assignee. No body. Checks the status first, then 409 `outsource_job_required`
+        for outsourced work, then 409 `process_required` without a process. A process
+        retired after it was chosen is fine.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`, `outsource_job_required` or `process_required`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/cancel:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: cancelWorkOrder
+      summary: Cancel a work order
+      description: |
+        From `submitted` or `returned` the requester or `work_orders:manage` may cancel,
+        with an optional reason. From `accepted` or `in_progress` only
+        `work_orders:manage` may, and a reason is required. Cancelled work cannot be
+        restored. Writes the audit record `work_order_cancel`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CancelRequest"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/events:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    get:
+      tags: [Work orders]
+      operationId: listWorkOrderEvents
+      summary: History of a work order, newest first (`work_orders:view`)
+      description: |
+        One entry for the creation and one for every change.
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of events. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/EventPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
 components:
   securitySchemes:
     bearerAuth:
@@ -390,6 +975,11 @@ components:
       in: path
       required: true
       description: Workshop key. An unknown one returns 404.
+      schema: {type: string}
+    Id:
+      name: id
+      in: path
+      required: true
       schema: {type: string}
     ProcessId:
       name: processId
@@ -489,7 +1079,11 @@ components:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
     ServiceUnavailable:
-      description: "`upstream_unavailable`: the identity provider cannot be reached and no signing keys are cached."
+      description: |
+        `upstream_unavailable`: the identity provider cannot be reached and no
+        signing keys are cached. Where orders and work orders are written, also
+        that concurrent writes kept the request from finishing, or that a stock
+        part was chosen while no parts catalog is connected.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
@@ -715,7 +1309,9 @@ components:
             `unauthenticated`, `forbidden`, `missing_role`, `not_found`,
             `method_not_allowed`, `version_conflict`, `payload_too_large`,
             `if_match_required`, `internal_error`, `upstream_unavailable`.
-            Business: `process_exists`, `binding_exists`.
+            Business: `process_exists`, `binding_exists`, `invalid_transition`,
+            `outsource_job_required`, `process_required`, `process_unavailable`,
+            `request_conflict`.
         message: {type: string, description: English fallback text; never contains internal details.}
         details:
           type: object
@@ -724,3 +1320,340 @@ components:
             fields:
               type: array
               items: {$ref: "#/components/schemas/FieldError"}
+    WorkOrderStatus:
+      type: string
+      enum: [submitted, returned, accepted, in_progress, completed, cancelled]
+    Priority:
+      type: string
+      enum: [low, normal, high]
+    Fulfillment:
+      type: string
+      enum: [in_house, outsourced]
+    SourceSystem:
+      type: string
+      enum: [part-numbers, manual]
+    NullableDate:
+      type: [string, "null"]
+      format: date
+      pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    Quantity:
+      type: integer
+      minimum: 1
+      maximum: 9999
+    Reason:
+      type: string
+      minLength: 1
+      maxLength: 2000
+      description: Not blank.
+    RequesterProfile:
+      type: object
+      additionalProperties: false
+      description: Name claims of the requester. Empty ones are dropped.
+      properties:
+        name: {type: string, maxLength: 200}
+        given_name: {type: string, maxLength: 200}
+        family_name: {type: string, maxLength: 200}
+        middle_name: {type: string, maxLength: 200}
+        nickname: {type: string, maxLength: 200}
+        name_preference: {type: string, maxLength: 200}
+        name_order_preference: {type: string, maxLength: 200}
+    IntakeRequest:
+      type: object
+      additionalProperties: false
+      required: [requestId, system, title, requester, projectKey, items]
+      properties:
+        requestId: {type: string, format: uuid}
+        system: {type: string, enum: [part-numbers]}
+        workshop: {type: string, description: Workshop key; the default workshop when omitted.}
+        title: {type: string, minLength: 1, maxLength: 100, description: No leading or trailing whitespace.}
+        requester:
+          type: object
+          additionalProperties: false
+          required: [id, name]
+          properties:
+            id: {type: string, minLength: 1, maxLength: 100, description: Token `sub`.}
+            name: {type: string, minLength: 1, maxLength: 200}
+            profile: {$ref: "#/components/schemas/RequesterProfile"}
+        projectKey: {type: string, minLength: 1, maxLength: 100}
+        bomReleaseNo: {type: [string, "null"], minLength: 1, maxLength: 50}
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/IntakeItem"}
+    IntakeItem:
+      type: object
+      additionalProperties: false
+      required: [itemId, partNumber, name, revision, material, fileLocation, quantity]
+      properties:
+        itemId: {type: string, minLength: 1, maxLength: 100, description: Unique in the request.}
+        partNumber: {type: string, minLength: 1, maxLength: 60}
+        name: {type: string, minLength: 1, maxLength: 100, description: No leading or trailing whitespace.}
+        revision: {type: string, minLength: 1, maxLength: 20}
+        material: {type: string, minLength: 1, maxLength: 100}
+        fileLocation: {type: string, maxLength: 500, description: Empty for a part at the root.}
+        quantity: {$ref: "#/components/schemas/Quantity"}
+        dueDate: {$ref: "#/components/schemas/NullableDate"}
+        note: {type: string, maxLength: 2000}
+        processId: {type: [string, "null"]}
+        stockPartId: {type: [string, "null"], description: Refused with 503 while no parts catalog is connected.}
+        stockSpec: {type: string, maxLength: 200, description: No leading or trailing whitespace. Not together with `stockPartId`.}
+        stockSource: {type: string, maxLength: 100, description: No leading or trailing whitespace.}
+    ManualPart:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        partNumber: {type: string, maxLength: 60}
+        name: {type: string, minLength: 1, maxLength: 100, description: No leading or trailing whitespace.}
+        revision: {type: string, maxLength: 20}
+        material: {type: string, maxLength: 100}
+        fileLocation: {type: string, maxLength: 500, description: Location or URL of the drawing.}
+    OrderCreate:
+      type: object
+      additionalProperties: false
+      required: [title, items]
+      properties:
+        title: {type: string, minLength: 1, maxLength: 100, description: No leading or trailing whitespace.}
+        workshop: {type: string, description: Workshop key; the default workshop when omitted.}
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/ManualItem"}
+    ManualItem:
+      type: object
+      additionalProperties: false
+      required: [part, quantity]
+      properties:
+        part: {$ref: "#/components/schemas/ManualPart"}
+        quantity: {$ref: "#/components/schemas/Quantity"}
+        dueDate: {$ref: "#/components/schemas/NullableDate"}
+        note: {type: string, maxLength: 2000}
+        processId: {type: [string, "null"]}
+        stockPartId: {type: [string, "null"], description: Refused with 503 while no parts catalog is connected.}
+        stockSpec: {type: string, maxLength: 200, description: No leading or trailing whitespace. Not together with `stockPartId`.}
+        stockSource: {type: string, maxLength: 100, description: No leading or trailing whitespace.}
+    OrderUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        title: {type: string, minLength: 1, maxLength: 100, description: No leading or trailing whitespace.}
+    WorkOrderPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        quantity: {$ref: "#/components/schemas/Quantity"}
+        dueDate: {$ref: "#/components/schemas/NullableDate"}
+        note: {type: string, maxLength: 2000}
+        part: {$ref: "#/components/schemas/ManualPart"}
+        processId: {type: [string, "null"]}
+        stockPartId: {type: [string, "null"]}
+        stockSpec: {type: string, maxLength: 200}
+        stockSource: {type: string, maxLength: 100}
+        machine: {type: string, maxLength: 100}
+        fulfillment: {$ref: "#/components/schemas/Fulfillment"}
+        assigneeId: {type: [string, "null"], description: A known user, or null to unassign.}
+        priority: {$ref: "#/components/schemas/Priority"}
+    WorkOrderAccept:
+      type: object
+      additionalProperties: false
+      properties:
+        processId: {type: [string, "null"]}
+        stockPartId: {type: [string, "null"]}
+        stockSpec: {type: string, maxLength: 200}
+        stockSource: {type: string, maxLength: 100}
+        machine: {type: string, maxLength: 100}
+        fulfillment: {$ref: "#/components/schemas/Fulfillment"}
+        assigneeId: {type: [string, "null"]}
+        priority: {$ref: "#/components/schemas/Priority"}
+    ReturnRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {$ref: "#/components/schemas/Reason"}
+    CancelRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: {$ref: "#/components/schemas/Reason"}
+    OrderSource:
+      type: object
+      required: [system, projectKey, bomReleaseNo]
+      properties:
+        system: {$ref: "#/components/schemas/SourceSystem"}
+        projectKey: {type: [string, "null"]}
+        bomReleaseNo: {type: [string, "null"]}
+    Progress:
+      type: object
+      required: [total, completed, cancelled]
+      properties:
+        total: {type: integer}
+        completed: {type: integer}
+        cancelled: {type: integer}
+    OrderSummary:
+      type: object
+      required: [id, workshop, "no", title, source, requester, version, createdAt, updatedAt, progress]
+      properties:
+        id: {type: string}
+        workshop: {type: string, description: Workshop key.}
+        "no": {type: integer, description: Running number of the order.}
+        title: {type: string}
+        source: {$ref: "#/components/schemas/OrderSource"}
+        requester: {$ref: "#/components/schemas/Actor"}
+        version: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+        progress: {$ref: "#/components/schemas/Progress"}
+    Order:
+      allOf:
+        - {$ref: "#/components/schemas/OrderSummary"}
+        - type: object
+          required: [workOrders]
+          properties:
+            workOrders:
+              type: array
+              maxItems: 100
+              items: {$ref: "#/components/schemas/WorkOrder"}
+    OrderPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/OrderSummary"}
+        nextCursor: {type: string, description: Absent on the last page.}
+    Source:
+      type: object
+      required: [system, projectKey, itemId, bomReleaseNo]
+      properties:
+        system: {$ref: "#/components/schemas/SourceSystem"}
+        projectKey: {type: [string, "null"]}
+        itemId: {type: [string, "null"]}
+        bomReleaseNo: {type: [string, "null"]}
+    Part:
+      type: object
+      required: [partNumber, name, revision, material, fileLocation]
+      properties:
+        partNumber: {type: string}
+        name: {type: string}
+        revision: {type: string}
+        material: {type: string}
+        fileLocation: {type: string}
+    Counts:
+      type: object
+      required: [produced, passed, rework, scrapped, awaitingInspection, remaining]
+      properties:
+        produced: {type: integer}
+        passed: {type: integer}
+        rework: {type: integer}
+        scrapped: {type: integer}
+        awaitingInspection: {type: integer, description: Produced minus passed, rework and scrapped.}
+        remaining: {type: integer, description: "Quantity minus passed and awaiting inspection, at least 0."}
+    OrderRef:
+      type: object
+      required: [id, "no", title]
+      properties:
+        id: {type: string}
+        "no": {type: integer}
+        title: {type: string}
+    ProcessRef:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: string}
+        name: {type: string}
+    OutsourceJobRef:
+      type: object
+      required: [id, "no", stage, vendorName, expectedAt]
+      properties:
+        id: {type: string}
+        "no": {type: integer}
+        stage: {type: string}
+        vendorName: {type: string}
+        expectedAt: {$ref: "#/components/schemas/NullableDate"}
+    WorkOrder:
+      type: object
+      required: [id, workshop, order, "no", status, source, part, quantity, dueDate, note, requester, counts, process, stockPartId, stockSpec, stockKey, stockSource, machine, fulfillment, outsourceJob, assignee, priority, statusReason, closedShort, overdue, version, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        workshop: {type: string, description: Workshop key.}
+        order: {$ref: "#/components/schemas/OrderRef"}
+        "no": {type: integer, description: Running number of the work order.}
+        status: {$ref: "#/components/schemas/WorkOrderStatus"}
+        source: {$ref: "#/components/schemas/Source"}
+        part: {$ref: "#/components/schemas/Part"}
+        quantity: {$ref: "#/components/schemas/Quantity"}
+        dueDate: {$ref: "#/components/schemas/NullableDate"}
+        note: {type: string}
+        requester: {$ref: "#/components/schemas/Actor"}
+        counts: {$ref: "#/components/schemas/Counts"}
+        process:
+          anyOf:
+            - {$ref: "#/components/schemas/ProcessRef"}
+            - {type: "null"}
+        stockPartId: {type: [string, "null"]}
+        stockSpec: {type: string}
+        stockKey: {type: string, description: "Groups work made from the same stock; empty without stock."}
+        stockSource: {type: string}
+        machine: {type: string}
+        fulfillment: {$ref: "#/components/schemas/Fulfillment"}
+        outsourceJob:
+          description: Currently always null.
+          anyOf:
+            - {$ref: "#/components/schemas/OutsourceJobRef"}
+            - {type: "null"}
+        assignee:
+          anyOf:
+            - {$ref: "#/components/schemas/Actor"}
+            - {type: "null"}
+        priority: {$ref: "#/components/schemas/Priority"}
+        statusReason: {type: [string, "null"], description: Why the work was returned or cancelled.}
+        closedShort: {type: boolean}
+        overdue: {type: boolean}
+        version: {type: integer}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    WorkOrderPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/WorkOrder"}
+        nextCursor: {type: string, description: Absent on the last page.}
+    EventChange:
+      type: object
+      required: [field, from, to]
+      properties:
+        field: {type: string, description: "A field of the work order, such as `status` or `part.name`."}
+        from: {description: "The earlier value, null when there was none."}
+        to: {description: "The new value, null when removed."}
+    Event:
+      type: object
+      required: [id, workOrderId, action, objectType, objectId, at, actor, changes, reason, automatic]
+      properties:
+        id: {type: string}
+        workOrderId: {type: string}
+        action: {type: string, description: "`create`, `update`, `accept`, `return`, `resubmit`, `start` or `cancel`; more may follow."}
+        objectType: {type: string, description: "`work_order`; more may follow."}
+        objectId: {type: string}
+        at: {type: string, format: date-time}
+        actor: {$ref: "#/components/schemas/Actor"}
+        changes:
+          type: array
+          items: {$ref: "#/components/schemas/EventChange"}
+        reason: {type: [string, "null"]}
+        automatic: {type: boolean, description: True when the service made the change by itself.}
+    EventPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/Event"}
+        nextCursor: {type: string, description: Absent on the last page.}

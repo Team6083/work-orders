@@ -40,7 +40,7 @@ type handler func(w http.ResponseWriter, r *http.Request) error
 
 // handle adapts h to http.HandlerFunc. A returned *httpx.APIError (anywhere in
 // the chain) is sent as is; store.ErrVersionConflict becomes 412
-// version_conflict; auth failures map through their APIError; anything else is
+// version_conflict; store.ErrBusy becomes 503 upstream_unavailable; auth failures map through their APIError; anything else is
 // logged at error level and answered with 500 internal_error.
 func (a *App) handle(h handler) func(http.ResponseWriter, *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +59,8 @@ func (a *App) fail(w http.ResponseWriter, r *http.Request, err error) {
 		ae = authErr.APIError()
 	case errors.Is(err, store.ErrVersionConflict):
 		ae = httpx.VersionConflict()
+	case errors.Is(err, store.ErrBusy):
+		ae = httpx.UpstreamUnavailable("Too many changes at once; try again.")
 	default:
 		a.Logger.LogAttrs(r.Context(), slog.LevelError, "unhandled error",
 			slog.String("error", err.Error()),
@@ -73,6 +75,15 @@ const apiPrefix = "/api/v1"
 // now is the timestamp for new and updated documents: UTC, millisecond
 // precision (what MongoDB stores), so a response matches a later read.
 func now() time.Time { return time.Now().UTC().Truncate(time.Millisecond) }
+
+// today is the current date in the configured time zone, as YYYY-MM-DD.
+func (a *App) today() string {
+	clock := a.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	return clock().In(a.Config.Location).Format(time.DateOnly)
+}
 
 // writeVersioned sends a resource with its strong ETag.
 func writeVersioned(w http.ResponseWriter, status int, version int64, body any) {

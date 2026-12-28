@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/mongo"
 )
@@ -11,6 +13,16 @@ import (
 // ErrVersionConflict is returned by RunTx when the transaction kept hitting
 // write conflicts. Callers map it to 412 version_conflict.
 var ErrVersionConflict = errors.New("store: version conflict")
+
+// ErrBusy is returned by RunTxRetrying when concurrent writes kept it from
+// finishing. Callers map it to 503 upstream_unavailable.
+var ErrBusy = errors.New("store: too many concurrent writes")
+
+const (
+	retryFor        = 10 * time.Second
+	retryBackoff    = 5 * time.Millisecond
+	retryMaxBackoff = 200 * time.Millisecond
+)
 
 // MaxTxAttempts is the total number of times RunTx runs the callback
 // (the first try included).
@@ -42,6 +54,29 @@ func (s *Store) RunTx(ctx context.Context, fn func(ctx context.Context) error) e
 		last = err
 	}
 	return fmt.Errorf("%w (after %d attempts): %w", ErrVersionConflict, MaxTxAttempts, last)
+}
+
+// RunTxRetrying is RunTx for writes without a precondition of the caller, such
+// as creating documents: losing to a concurrent write is no reason to fail, so
+// the callback runs again, after a jittered backoff, for up to about ten
+// seconds. Then it returns an error wrapping ErrBusy.
+func (s *Store) RunTxRetrying(ctx context.Context, fn func(ctx context.Context) error) error {
+	deadline := time.Now().Add(retryFor)
+	for backoff := retryBackoff; ; backoff = min(2*backoff, retryMaxBackoff) {
+		err := s.runOnce(ctx, fn)
+		if err == nil || !isTransient(err) || ctx.Err() != nil {
+			return err
+		}
+		wait := backoff/2 + rand.N(backoff/2+1)
+		if time.Now().Add(wait).After(deadline) {
+			return fmt.Errorf("%w: %w", ErrBusy, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 func (s *Store) runOnce(ctx context.Context, fn func(ctx context.Context) error) error {

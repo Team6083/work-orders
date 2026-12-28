@@ -44,6 +44,11 @@ func NewPrincipal(cfg *config.Config, sub, name, email string, groups, realmRole
 	return p
 }
 
+// HasAnyRole reports whether the token has at least one role in want.
+func (p *Principal) HasAnyRole(want config.RoleList) bool {
+	return matchesAny(want, p.RealmRoles, p.ClientRoles)
+}
+
 // matchesAny reports whether the token has at least one role in want.
 func matchesAny(want config.RoleList, realm, client []string) bool {
 	return slices.ContainsFunc(want.Realm, func(r string) bool { return slices.Contains(realm, r) }) ||

@@ -26,6 +26,8 @@ Formats:
 | `OIDC_GROUPS_CLAIM` | `groups` | no | claim name | Token claim holding group paths, used by role bindings on groups. The Keycloak mapper must emit full paths (for example `/example/mech`). |
 | `ALLOWED_ROLES` | unset (no restriction) | no | role list | Roles that may use the service. Callers matching `ADMIN_ROLES` always pass. Others get 403 `missing_role`, except on `GET /api/v1/me`, which answers with `allowed` false. |
 | `ADMIN_ROLES` | none | yes | role list with at least one entry | Server administrators: every scope on every workshop. |
+| `INTAKE_ROLES` | unset (nobody) | no | role list | Roles of the service accounts that may submit orders with `POST /api/v1/intake/work-orders`, for example `work-orders-api:intake`. Unset: the service starts, logs that no system may submit orders, and the endpoint always answers 403. Neither `ADMIN_ROLES` nor role bindings grant it. |
+| `TIMEZONE` | `Asia/Taipei` | no | IANA time zone name | Time zone that decides what day it is when telling whether work is overdue. An unknown name stops the start. The zone database is built into the program. |
 | `CORS_ALLOWED_ORIGINS` | unset (CORS off) | no | list of origins, each `https://host[:port]` style with no path | Exact-match allowed origins. Set only when the frontend is served from a different origin. |
 
 ## Notes
