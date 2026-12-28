@@ -4,10 +4,23 @@ A Go API for manufacturing work orders, backed by MongoDB and Keycloak.
 
 This repository contains only the API. The frontend lives in a separate repository.
 
-The service is at an early stage: it signs callers in, manages who may do what on
-a workshop (roles bound to Keycloak groups, realm roles, client roles or users),
-keeps the list of machining processes, and searches users. It does not handle
-work orders yet.
+People enter orders by hand and other systems submit them. A shop accepts or
+returns each work order, records production and inspection, and the work order
+completes by itself once enough parts have passed. Roles are bound to Keycloak
+groups, realm roles, client roles or users. Outsourcing and a parts catalog for
+stock are not available yet.
+
+## Try it locally
+
+No Keycloak realm needed: the demo brings its own, with public credentials for
+local use only.
+
+```sh
+docker compose -f examples/demo/docker-compose.yml up --build --wait
+examples/demo/demo.sh   # needs curl and jq
+```
+
+See [examples/demo/README.md](examples/demo/README.md).
 
 ## Quick start
 

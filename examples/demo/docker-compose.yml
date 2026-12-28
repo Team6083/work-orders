@@ -1,0 +1,104 @@
+# Self-contained local demo: MongoDB, Keycloak with a ready-made realm, and
+# work-orders built from this repository. All credentials here and in realm.json
+# are public: local use only, never expose this stack.
+#
+#   docker compose -f examples/demo/docker-compose.yml up --build --wait
+#
+# work-orders and work-orders-ready share the network namespace of keycloak, so
+# http://localhost:8081/realms/demo is the same issuer on the host and inside
+# the service container. That is why keycloak publishes all the ports.
+#
+# Ports in use? Set API_PORT, OPS_PORT or KEYCLOAK_PORT for docker compose and
+# demo.sh alike. KEYCLOAK_PORT is part of the issuer, so it must not be 8080,
+# 9000 or 9090, which are taken inside the shared network namespace.
+name: work-orders-demo
+
+services:
+  mongo:
+    image: mongo:8
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'mongo:27017'}]}).ok }"
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_HTTP_PORT: "${KEYCLOAK_PORT:-8081}"
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8081}
+      KC_HEALTH_ENABLED: "true"
+      # Admin console (master realm) at http://localhost:8081.
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./realm.json:/opt/keycloak/data/import/realm.json:ro,z
+    ports:
+      - "127.0.0.1:${API_PORT:-8080}:8080" # work-orders API
+      - "127.0.0.1:${OPS_PORT:-9090}:9090" # work-orders ops
+      - "127.0.0.1:${KEYCLOAK_PORT:-8081}:${KEYCLOAK_PORT:-8081}" # Keycloak
+    healthcheck:
+      # The image has no curl; bash can speak HTTP over /dev/tcp.
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/9000; printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; read -r line <&3; [[ $$line == *' 200 '* ]]"
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 30s
+
+  work-orders:
+    build:
+      context: ../..
+    network_mode: "service:keycloak"
+    depends_on:
+      mongo:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+        restart: true
+    environment:
+      MONGO_URI: mongodb://mongo:27017/work-orders?replicaSet=rs0
+      OIDC_ISSUER: http://localhost:${KEYCLOAK_PORT:-8081}/realms/demo
+      OIDC_AUDIENCE: work-orders-api
+      ADMIN_ROLES: work-orders-admin
+      INTAKE_ROLES: work-orders-api:intake
+
+  # The work-orders image has no shell, so it cannot check itself. This idle
+  # container asks /readyz for it, which makes `up --wait` wait for the API.
+  work-orders-ready:
+    image: quay.io/keycloak/keycloak:26.8.4
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    network_mode: "service:keycloak"
+    depends_on:
+      keycloak:
+        condition: service_healthy
+        restart: true
+      work-orders:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/9090; printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; read -r line <&3; [[ $$line == *' 200 '* ]]"
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  mongo-data:
