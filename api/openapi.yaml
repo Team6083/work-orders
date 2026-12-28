@@ -541,7 +541,7 @@ components:
       required: [id, name]
       properties:
         id: {type: string, description: Token `sub`.}
-        name: {type: string, description: The current name of the user, or the id when unknown.}
+        name: {type: string, description: "The current name of the user, or the id when unknown."}
         profile: {$ref: "#/components/schemas/NameProfile"}
     Workshop:
       type: object
