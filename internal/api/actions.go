@@ -20,6 +20,8 @@ func init() {
 		mux.HandleFunc("POST "+base+"resubmit", a.handle(a.resubmitWorkOrder))
 		mux.HandleFunc("POST "+base+"start", a.handle(a.startWorkOrder))
 		mux.HandleFunc("POST "+base+"cancel", a.handle(a.cancelWorkOrder))
+		mux.HandleFunc("POST "+base+"close-short", a.handle(a.closeShortWorkOrder))
+		mux.HandleFunc("POST "+base+"reopen", a.handle(a.reopenWorkOrder))
 	})
 }
 
@@ -36,6 +38,8 @@ type action struct {
 	to      string
 	changes []store.Change
 	reason  *string
+	// historyOnly keeps the reason out of the status reason.
+	historyOnly bool
 	// audit is the action of the audit record, empty for none.
 	audit string
 }
@@ -46,6 +50,9 @@ func (a *App) perform(ctx context.Context, w http.ResponseWriter, acc *workOrder
 	x.next.Status = x.to
 	// A status reason belongs to the status it was given for.
 	x.next.StatusReason = x.reason
+	if x.historyOnly {
+		x.next.StatusReason = nil
+	}
 	changes := append([]store.Change{{Field: "status", From: from, To: x.to}}, x.changes...)
 	saved, err := a.saveChange(ctx, acc.Principal, x.next, x.name, changes, x.reason)
 	if err != nil {
@@ -130,19 +137,16 @@ func (a *App) returnWorkOrder(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	var in reasonBody
-	if aerr := httpx.DecodeJSON(w, r, &in); aerr != nil {
+	reason, aerr := decodeReason(w, r)
+	if aerr != nil {
 		return aerr
-	}
-	if e := reasonError(in.Reason, true); e != nil {
-		return httpx.InvalidRequest("Invalid request.", *e)
 	}
 	wo := acc.WorkOrder
 	if wo.Status != store.StatusSubmitted && wo.Status != store.StatusAccepted {
 		return errInvalidTransition()
 	}
 	return a.perform(r.Context(), w, acc, action{
-		name: store.ActionReturn, next: *wo, to: store.StatusReturned, reason: in.Reason, audit: "work_order_return",
+		name: store.ActionReturn, next: *wo, to: store.StatusReturned, reason: reason, audit: "work_order_return",
 	})
 }
 
@@ -164,20 +168,86 @@ func (a *App) startWorkOrder(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	next := *acc.WorkOrder
-	switch {
-	case next.Status != store.StatusAccepted:
+	if next.Status != store.StatusAccepted {
 		return errInvalidTransition()
-	case next.Fulfillment == store.FulfillmentOutsourced:
-		return httpx.Conflict("outsource_job_required", "Outsourced work is started through its outsource job.")
-	case next.ProcessID == nil:
-		return httpx.Conflict("process_required", "Choose a process before starting.")
 	}
-	var changes []store.Change
-	if next.AssigneeID == nil {
-		next.AssigneeID = &acc.Principal.Sub
-		changes = []store.Change{{Field: "assigneeId", From: nil, To: acc.Principal.Sub}}
+	changes, aerr := takeUp(&next, acc.Principal.Sub)
+	if aerr != nil {
+		return aerr
 	}
 	return a.perform(r.Context(), w, acc, action{name: store.ActionStart, next: next, to: store.StatusInProgress, changes: changes})
+}
+
+// takeUp checks that the work of wo, which is accepted, can start, and makes
+// sub its assignee when there is none. It returns what else than the status
+// changes.
+func takeUp(wo *store.WorkOrder, sub string) ([]store.Change, *httpx.APIError) {
+	switch {
+	case wo.Fulfillment == store.FulfillmentOutsourced:
+		return nil, httpx.Conflict("outsource_job_required", "Outsourced work is started through its outsource job.")
+	case wo.ProcessID == nil:
+		return nil, httpx.Conflict("process_required", "Choose a process before starting.")
+	case wo.AssigneeID != nil:
+		return nil, nil
+	}
+	wo.AssigneeID = &sub
+	return []store.Change{{Field: "assigneeId", From: nil, To: sub}}, nil
+}
+
+// decodeReason reads a body whose reason is required.
+func decodeReason(w http.ResponseWriter, r *http.Request) (*string, *httpx.APIError) {
+	var in reasonBody
+	if aerr := httpx.DecodeJSON(w, r, &in); aerr != nil {
+		return nil, aerr
+	}
+	if e := reasonError(in.Reason, true); e != nil {
+		return nil, httpx.InvalidRequest("Invalid request.", *e)
+	}
+	return in.Reason, nil
+}
+
+// closeShortWorkOrder finishes work although too few parts passed.
+func (a *App) closeShortWorkOrder(w http.ResponseWriter, r *http.Request) error {
+	acc, err := a.beginAction(r, (*workOrderAccess).manage)
+	if err != nil {
+		return err
+	}
+	reason, aerr := decodeReason(w, r)
+	if aerr != nil {
+		return aerr
+	}
+	next := *acc.WorkOrder
+	switch {
+	case next.Status != store.StatusInProgress:
+		return errInvalidTransition()
+	case next.Counts.AwaitingInspection > 0:
+		return httpx.Conflict("inspection_pending", "Parts are still awaiting inspection.")
+	}
+	next.ClosedShort = true
+	return a.perform(r.Context(), w, acc, action{
+		name: store.ActionCloseShort, next: next, to: store.StatusCompleted, reason: reason,
+		changes: []store.Change{{Field: "closedShort", From: false, To: true}}, audit: "work_order_close_short",
+	})
+}
+
+func (a *App) reopenWorkOrder(w http.ResponseWriter, r *http.Request) error {
+	acc, err := a.beginAction(r, (*workOrderAccess).manage)
+	if err != nil {
+		return err
+	}
+	reason, aerr := decodeReason(w, r)
+	if aerr != nil {
+		return aerr
+	}
+	next := *acc.WorkOrder
+	if next.Status != store.StatusCompleted || !next.ClosedShort {
+		return errInvalidTransition()
+	}
+	next.ClosedShort = false
+	return a.perform(r.Context(), w, acc, action{
+		name: store.ActionReopen, next: next, to: store.StatusInProgress, reason: reason, historyOnly: true,
+		changes: []store.Change{{Field: "closedShort", From: true, To: false}}, audit: "work_order_reopen",
+	})
 }
 
 func (a *App) cancelWorkOrder(w http.ResponseWriter, r *http.Request) error {

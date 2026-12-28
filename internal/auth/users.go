@@ -25,8 +25,6 @@ const MaxSearchResults = 20
 
 const (
 	touchCacheSize = 10000
-
-	maxNameClaim = 200 // characters
 )
 
 // nameClaims are the claims kept as the name profile of a user.
@@ -39,7 +37,7 @@ var nameClaims = []string{
 func IsNameClaim(claim string) bool { return slices.Contains(nameClaims, claim) }
 
 // MaxNameClaim is the longest name claim kept, in characters.
-const MaxNameClaim = maxNameClaim
+const MaxNameClaim = 200
 
 // nameProfile picks the name claims out of a token. A claim that is not a
 // string, is empty or is too long is left out. The result is nil if none remains.
@@ -47,7 +45,7 @@ func nameProfile(claims map[string]any) store.NameProfile {
 	var out store.NameProfile
 	for _, c := range nameClaims {
 		s, ok := claims[c].(string)
-		if !ok || s == "" || utf8.RuneCountInString(s) > maxNameClaim {
+		if !ok || s == "" || utf8.RuneCountInString(s) > MaxNameClaim {
 			continue
 		}
 		if out == nil {

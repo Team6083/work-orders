@@ -28,6 +28,7 @@ const (
 	CollOrders          = "orders"
 	CollWorkOrders      = "workOrders"
 	CollWorkOrderEvents = "workOrderEvents"
+	CollRecords         = "workOrderRecords"
 	CollIntakeRequests  = "intakeRequests"
 	CollCounters        = "counters"
 )
@@ -77,6 +78,9 @@ func (s *Store) WorkOrders() *mongo.Collection { return s.db.Collection(CollWork
 
 // WorkOrderEvents returns the collection of work order history.
 func (s *Store) WorkOrderEvents() *mongo.Collection { return s.db.Collection(CollWorkOrderEvents) }
+
+// Records returns the collection of production and inspection records.
+func (s *Store) Records() *mongo.Collection { return s.db.Collection(CollRecords) }
 
 // IntakeRequests returns the collection of received submissions.
 func (s *Store) IntakeRequests() *mongo.Collection { return s.db.Collection(CollIntakeRequests) }

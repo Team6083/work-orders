@@ -19,14 +19,16 @@ info:
       and a server admin holds every scope on every workshop.
     * Checks run in this order: 401, 403 `missing_role`, 404 unknown workshop,
       403 `forbidden`, 404 unknown sub-resource (also one of another workshop),
-      `If-Match`, body validation, 409. Orders and work orders are 404 before
-      403.
+      `If-Match`, body validation, 409. Orders, work orders and records are 404
+      before 403.
     * Processes, bindings, orders and work orders are versioned. Creates, reads
       of one order or work order and updates return a strong `ETag` (for example
       `"3"`); `PATCH`, `DELETE` and work order actions must send `If-Match`. A
       missing header or `*` returns 428 `if_match_required`; a stale or weak tag
       returns 412 `version_conflict`; a malformed header returns 400
       `invalid_request` with `details.fields[].field` set to `If-Match`.
+      Records have no version: adding one needs no `If-Match`, and voiding one
+      needs the `ETag` of its work order.
     * A modification that changes nothing is not written, does not bump the
       version and returns 200 with the unchanged `ETag`.
     * Request bodies are limited to 1 MiB (413 `payload_too_large`). Unknown body
@@ -54,6 +56,8 @@ tags:
     description: Batches of work orders submitted together.
   - name: Work orders
     description: One thing to make, from submission to the end of work.
+  - name: Records
+    description: Reports of production and inspection, and the totals made from them.
 security:
   - bearerAuth: []
 paths:
@@ -663,11 +667,15 @@ paths:
         | `fulfillment` | manager | submitted, accepted |
         | `assigneeId`, `priority` | manager | submitted, accepted, in_progress |
 
-        Sending a field that cannot change in the current status is 409
-        `invalid_transition`. `part` replaces the whole part. `assigneeId`, `dueDate`,
+        Changing a field that cannot change in the current status is 409
+        `invalid_transition`; a field sent with its current value is no change and
+        is allowed in every status. The 403 for fields that need
+        `work_orders:manage` depends on the fields sent, whatever their values.
+        `part` replaces the whole part. `assigneeId`, `dueDate`,
         `processId` and `stockPartId` accept null. Sending `stockSpec` clears
-        `stockPartId`; `stockPartId` null clears both; a `stockPartId` together with a
-        non-empty `stockSpec` is 400. Sending the current retired process or current
+        `stockPartId`, unless it equals the current `stockSpec`; `stockPartId` null
+        clears both; a `stockPartId` together with a non-empty `stockSpec` is 400.
+        Sending the current retired process or current
         stock part again is no change. A new retired process is 409
         `process_unavailable` (`details.items` of `{id}`), removing the process of work
         in progress is 409 `process_required`, and a new `stockPartId` is 503
@@ -676,7 +684,9 @@ paths:
         A request that changes nothing is not written, adds no history and returns 200
         with the unchanged `ETag`. Checks run in this order: 401, 403, 404, 403,
         `If-Match`, field values (400), 409; malformed JSON and unknown fields are
-        reported before `If-Match`, as permission depends on the fields sent.
+        reported before `If-Match`, as permission depends on the fields sent. Of the
+        409 codes, `invalid_transition` is checked before the others and before the
+        503 for a new `stockPartId`.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -770,7 +780,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: {$ref: "#/components/schemas/ReturnRequest"}
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
       responses:
         "200":
           description: The updated work order.
@@ -946,6 +956,290 @@ paths:
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/close-short:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: closeShortWorkOrder
+      summary: Complete work with too few passed parts (`work_orders:manage`)
+      description: |
+        From `in_progress` to `completed` with `closedShort` true. The reason becomes
+        `statusReason`. Parts awaiting inspection are 409 `inspection_pending`. Writes
+        the audit record `work_order_close_short`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition` or `inspection_pending`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/reopen:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Work orders]
+      operationId: reopenWorkOrder
+      summary: Resume work that was closed short (`work_orders:manage`)
+      description: |
+        From `completed` back to `in_progress`, only for work orders with `closedShort`
+        true. `closedShort` and `statusReason` are cleared; the reason is kept in the
+        history. Writes the audit record `work_order_reopen`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
+      responses:
+        "200":
+          description: The updated work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrder"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/records:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    get:
+      tags: [Records]
+      operationId: listRecords
+      summary: Records of a work order, oldest first (`work_orders:view`)
+      description: |
+        All of them, voided ones included. Not paginated.
+      responses:
+        "200":
+          description: The records.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RecordList"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    post:
+      tags: [Records]
+      operationId: createRecord
+      summary: Report production or inspection
+      description: |
+        `production` needs `work_orders:produce` and `inspection` needs
+        `work_orders:inspect`; `work_orders:manage` alone allows neither. No
+        `If-Match`: reports made at the same time do not block each other, and all
+        checks are made against the work order as stored when the record is written.
+
+        Checks run in this order: 401, 403 `missing_role`, 404, the body as JSON
+        with known fields and `kind` (400), 403, the other fields (400), 409. A field
+        of the other kind is 400 `invalid`. `passed`, `rework` and `scrapped` must add
+        up to at least 1 (400 `out_of_range` on `passed`).
+
+        * `production` is possible in `accepted` and `in_progress`, `inspection` only
+          in `in_progress` (409 `invalid_transition`).
+        * In `accepted`, outsourced work is 409 `outsource_job_required` and work
+          without a process 409 `process_required`. Otherwise the first production
+          record starts the work like `start`: `in_progress`, and the reporter becomes
+          the assignee when there is none.
+        * An inspection of more parts than await inspection is 409 `exceeds_awaiting`.
+        * Work `in_progress` is completed once `passed` reaches `quantity` and nothing
+          awaits inspection.
+
+        The history gets `record_add`, followed by an `automatic` `start` or
+        `complete` when the status changes. 503 is also the answer when concurrent
+        writes kept the record from being stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/RecordCreate"}
+      responses:
+        "201":
+          description: The record with the updated work order. No `ETag`, as records have no version.
+          headers:
+            Location: {$ref: "#/components/headers/Location"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RecordChange"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`, `outsource_job_required`, `process_required` or `exceeds_awaiting`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/records/{recordId}:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+      - {$ref: "#/components/parameters/RecordId"}
+    get:
+      tags: [Records]
+      operationId: getRecord
+      summary: One record (`work_orders:view`)
+      description: |
+        404 also for a record of another work order.
+      responses:
+        "200":
+          description: The record.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Record"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/{id}/records/{recordId}/void:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+      - {$ref: "#/components/parameters/RecordId"}
+    post:
+      tags: [Records]
+      operationId: voidRecord
+      summary: Void a record
+      description: |
+        Records are never changed or deleted; a voided one no longer counts. Allowed
+        to the person who reported it, while holding the scope of its kind, and to
+        `work_orders:manage`. `If-Match` takes the `ETag` of the work order.
+
+        Possible while the work order is `in_progress`, or `completed` without being
+        closed short (409 `invalid_transition`). A void that would leave fewer parts
+        awaiting inspection than none is 409 `exceeds_awaiting`: void inspections
+        first. Completed work that no longer meets the completion condition goes back
+        to `in_progress`, and work that now meets it is completed.
+
+        Voiding a voided record again returns 200 and changes nothing; permission,
+        `If-Match` and the body are still checked. A change writes the audit record
+        `work_order_record_void`. The history gets `record_void` with the reason,
+        followed by an `automatic` `resume` or `complete` when the status changes.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
+      responses:
+        "200":
+          description: The record with the work order; the `ETag` is that of the work order.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/RecordChange"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition` or `exceeds_awaiting`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-order-totals:
+    get:
+      tags: [Records]
+      operationId: getWorkOrderTotals
+      summary: Ordered and passed parts of a project (`work_orders:view`)
+      description: |
+        Covers the work orders a system submitted for the project, not those entered
+        by hand, grouped by item and part revision and sorted by `itemId`, then
+        `revision`. Not paginated.
+
+        * `ordered`: unfinished work (also returned) counts with `quantity`, or with
+          the passed parts if those are more; completed and cancelled work counts with
+          the passed parts.
+        * `passed`: the passed parts of all work orders, cancelled ones included.
+      parameters:
+        - {name: projectKey, in: query, required: true, description: Project of the sending system., schema: {type: string, minLength: 1}}
+      responses:
+        "200":
+          description: The totals.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrderTotalList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
 components:
   securitySchemes:
     bearerAuth:
@@ -983,6 +1277,11 @@ components:
       schema: {type: string}
     ProcessId:
       name: processId
+      in: path
+      required: true
+      schema: {type: string}
+    RecordId:
+      name: recordId
       in: path
       required: true
       schema: {type: string}
@@ -1311,7 +1610,7 @@ components:
             `if_match_required`, `internal_error`, `upstream_unavailable`.
             Business: `process_exists`, `binding_exists`, `invalid_transition`,
             `outsource_job_required`, `process_required`, `process_unavailable`,
-            `request_conflict`.
+            `request_conflict`, `exceeds_awaiting`, `inspection_pending`.
         message: {type: string, description: English fallback text; never contains internal details.}
         details:
           type: object
@@ -1453,7 +1752,7 @@ components:
         stockSource: {type: string, maxLength: 100}
         machine: {type: string, maxLength: 100}
         fulfillment: {$ref: "#/components/schemas/Fulfillment"}
-        assigneeId: {type: [string, "null"], description: A known user, or null to unassign.}
+        assigneeId: {type: [string, "null"], description: "A known user, or null to unassign."}
         priority: {$ref: "#/components/schemas/Priority"}
     WorkOrderAccept:
       type: object
@@ -1467,7 +1766,7 @@ components:
         fulfillment: {$ref: "#/components/schemas/Fulfillment"}
         assigneeId: {type: [string, "null"]}
         priority: {$ref: "#/components/schemas/Priority"}
-    ReturnRequest:
+    ReasonRequest:
       type: object
       additionalProperties: false
       required: [reason]
@@ -1550,7 +1849,7 @@ components:
         passed: {type: integer}
         rework: {type: integer}
         scrapped: {type: integer}
-        awaitingInspection: {type: integer, description: Produced minus passed, rework and scrapped.}
+        awaitingInspection: {type: integer, description: "Produced minus passed, rework and scrapped."}
         remaining: {type: integer, description: "Quantity minus passed and awaiting inspection, at least 0."}
     OrderRef:
       type: object
@@ -1610,7 +1909,7 @@ components:
             - {$ref: "#/components/schemas/Actor"}
             - {type: "null"}
         priority: {$ref: "#/components/schemas/Priority"}
-        statusReason: {type: [string, "null"], description: Why the work was returned or cancelled.}
+        statusReason: {type: [string, "null"], description: "Why the work was returned, cancelled or closed short."}
         closedShort: {type: boolean}
         overdue: {type: boolean}
         version: {type: integer}
@@ -1629,7 +1928,7 @@ components:
       type: object
       required: [field, from, to]
       properties:
-        field: {type: string, description: "A field of the work order, such as `status` or `part.name`."}
+        field: {type: string, description: "A field of the work order, such as `status` or `part.name`, or of the record in record events."}
         from: {description: "The earlier value, null when there was none."}
         to: {description: "The new value, null when removed."}
     Event:
@@ -1638,8 +1937,8 @@ components:
       properties:
         id: {type: string}
         workOrderId: {type: string}
-        action: {type: string, description: "`create`, `update`, `accept`, `return`, `resubmit`, `start` or `cancel`; more may follow."}
-        objectType: {type: string, description: "`work_order`; more may follow."}
+        action: {type: string, description: "`create`, `update`, `accept`, `return`, `resubmit`, `start`, `cancel`, `close_short`, `reopen`, `record_add`, `record_void`, `complete` or `resume`; more may follow."}
+        objectType: {type: string, description: "`work_order` or `work_order_record`; more may follow."}
         objectId: {type: string}
         at: {type: string, format: date-time}
         actor: {$ref: "#/components/schemas/Actor"}
@@ -1657,3 +1956,79 @@ components:
           maxItems: 100
           items: {$ref: "#/components/schemas/Event"}
         nextCursor: {type: string, description: Absent on the last page.}
+    RecordKind:
+      type: string
+      enum: [production, inspection]
+    RecordCreate:
+      oneOf:
+        - {$ref: "#/components/schemas/ProductionCreate"}
+        - {$ref: "#/components/schemas/InspectionCreate"}
+    ProductionCreate:
+      type: object
+      additionalProperties: false
+      required: [kind, quantity]
+      properties:
+        kind: {type: string, enum: [production]}
+        quantity: {$ref: "#/components/schemas/Quantity"}
+        note: {type: string, maxLength: 2000}
+    InspectionCreate:
+      type: object
+      additionalProperties: false
+      description: "`passed`, `rework` and `scrapped` add up to at least 1."
+      required: [kind, passed, rework, scrapped]
+      properties:
+        kind: {type: string, enum: [inspection]}
+        passed: {type: integer, minimum: 0, maximum: 9999}
+        rework: {type: integer, minimum: 0, maximum: 9999}
+        scrapped: {type: integer, minimum: 0, maximum: 9999}
+        note: {type: string, maxLength: 2000}
+    Record:
+      type: object
+      required: [id, workOrderId, kind, quantity, passed, rework, scrapped, note, createdBy, createdAt, voidedBy, voidedAt, voidReason]
+      properties:
+        id: {type: string}
+        workOrderId: {type: string}
+        kind: {$ref: "#/components/schemas/RecordKind"}
+        quantity: {type: [integer, "null"], description: Set for production.}
+        passed: {type: [integer, "null"], description: Set for an inspection.}
+        rework: {type: [integer, "null"], description: Set for an inspection.}
+        scrapped: {type: [integer, "null"], description: Set for an inspection.}
+        note: {type: string}
+        createdBy: {$ref: "#/components/schemas/Actor"}
+        createdAt: {type: string, format: date-time}
+        voidedBy:
+          anyOf:
+            - {$ref: "#/components/schemas/Actor"}
+            - {type: "null"}
+        voidedAt: {type: [string, "null"], format: date-time}
+        voidReason: {type: [string, "null"]}
+    RecordChange:
+      description: A record together with its work order after the change.
+      allOf:
+        - {$ref: "#/components/schemas/Record"}
+        - type: object
+          required: [workOrder]
+          properties:
+            workOrder: {$ref: "#/components/schemas/WorkOrder"}
+    RecordList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/Record"}
+    WorkOrderTotal:
+      type: object
+      required: [itemId, revision, ordered, passed]
+      properties:
+        itemId: {type: string}
+        revision: {type: string}
+        ordered: {type: integer}
+        passed: {type: integer}
+    WorkOrderTotalList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/WorkOrderTotal"}

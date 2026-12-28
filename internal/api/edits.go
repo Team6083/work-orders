@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/team6083/work-orders/internal/auth"
 	"github.com/team6083/work-orders/internal/httpx"
@@ -35,27 +37,51 @@ func (p *workOrderPatch) managerOnly() bool {
 	return p.Machine.Set || p.Fulfillment.Set || p.AssigneeID.Set || p.Priority.Set
 }
 
-// editable reports whether every field of the patch may be changed in the
-// state of wo by the caller, who is its requester or a manager.
-func (p *workOrderPatch) editable(wo *store.WorkOrder, manage bool) bool {
+// editable reports whether the changed fields may be changed in the state of
+// wo by the caller, who is its requester or a manager. Only real changes count:
+// a field sent with its current value is allowed in every state.
+func editable(changed map[string]bool, wo *store.WorkOrder, manage bool) bool {
 	submitted, returned := wo.Status == store.StatusSubmitted, wo.Status == store.StatusReturned
 	accepted, started := wo.Status == store.StatusAccepted, wo.Status == store.StatusInProgress
 	request := submitted || returned
 	production := request || manage && (accepted || started)
-	rules := []struct{ set, ok bool }{
-		{p.Quantity.Set || p.DueDate.Set || p.Note.Set, request},
-		{p.Part.Set, request && wo.Source.System == store.SystemManual},
-		{p.ProcessID.Set || p.StockPartID.Set || p.StockSpec.Set || p.StockSource.Set, production},
-		{p.Machine.Set, submitted || accepted || started},
-		{p.Fulfillment.Set, submitted || accepted},
-		{p.AssigneeID.Set || p.Priority.Set, submitted || accepted || started},
+	rules := []struct {
+		fields []string
+		ok     bool
+	}{
+		{[]string{"quantity", "dueDate", "note"}, request},
+		{[]string{"part"}, request && wo.Source.System == store.SystemManual},
+		{[]string{"processId", "stockPartId", "stockSpec", "stockSource"}, production},
+		{[]string{"machine"}, submitted || accepted || started},
+		{[]string{"fulfillment"}, submitted || accepted},
+		{[]string{"assigneeId", "priority"}, submitted || accepted || started},
 	}
 	for _, r := range rules {
-		if r.set && !r.ok {
+		if !r.ok && slices.ContainsFunc(r.fields, func(f string) bool { return changed[f] }) {
 			return false
 		}
 	}
 	return true
+}
+
+// newStockPart reports whether the patch chooses another stock part than wo has.
+func (p *workOrderPatch) newStockPart(wo *store.WorkOrder) bool {
+	return p.StockPartID.Value != nil && !eqPtr(p.StockPartID.Value, wo.StockPartID)
+}
+
+// changedFields are the fields a valid patch of wo would change; changes is
+// what apply returned. All fields of the part count as "part".
+func (p *workOrderPatch) changedFields(wo *store.WorkOrder, changes []store.Change) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range changes {
+		field, _, _ := strings.Cut(c.Field, ".")
+		out[field] = true
+	}
+	// apply leaves a new stock part out, as it cannot be looked up.
+	if p.newStockPart(wo) {
+		out["stockPartId"] = true
+	}
+	return out
 }
 
 // checkText checks a text field that may be empty but not null.
@@ -118,7 +144,7 @@ func (a *App) checkPatch(ctx context.Context, wo *store.WorkOrder, p *workOrderP
 	checkText(&fe, "machine", p.Machine, shortName(maxMachine))
 	checkText(&fe, "fulfillment", p.Fulfillment, oneOf(store.FulfillmentInHouse, store.FulfillmentOutsourced))
 	checkText(&fe, "priority", p.Priority, oneOf(store.PriorityLow, store.PriorityNormal, store.PriorityHigh))
-	if id := p.AssigneeID.Value; id != nil {
+	if id := p.AssigneeID.Value; id != nil && !eqPtr(id, wo.AssigneeID) {
 		_, err := a.users.Get(ctx, *id)
 		switch {
 		case errors.Is(err, auth.ErrUserNotFound):
@@ -142,7 +168,7 @@ func patchConflict(wo *store.WorkOrder, p *workOrderPatch, process *store.Proces
 	if process != nil && process.Status == store.ProcessRetired {
 		return errProcessUnavailable([]map[string]any{{"id": wo.ID}})
 	}
-	if id := p.StockPartID.Value; id != nil && !eqPtr(id, wo.StockPartID) {
+	if p.newStockPart(wo) {
 		return errStockCatalog()
 	}
 	return nil
@@ -200,8 +226,10 @@ func (p *workOrderPatch) apply(wo store.WorkOrder) (store.WorkOrder, []store.Cha
 	if p.StockPartID.Set && p.StockPartID.Value == nil {
 		partID, spec = nil, ""
 	}
-	// A new stock part has been refused already; the chosen one keeps its name.
-	if p.StockSpec.Set && p.StockPartID.Value == nil {
+	// Text replaces a chosen part only when it says something else than the name
+	// of the part, or stockPartId is cleared too. A new stock part is refused
+	// later, and the chosen one keeps its name.
+	if p.StockSpec.Set && p.StockPartID.Value == nil && (p.StockPartID.Set || *p.StockSpec.Value != wo.StockSpec) {
 		partID, spec = nil, *p.StockSpec.Value
 	}
 	pointer("stockPartId", partID, &wo.StockPartID)
@@ -259,13 +287,14 @@ func (a *App) updateWorkOrder(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if !in.editable(wo, acc.manage()) {
+	next, changes := in.apply(*wo)
+	changed := in.changedFields(wo, changes)
+	if !editable(changed, wo, acc.manage()) {
 		return errInvalidTransition()
 	}
 	if aerr := patchConflict(wo, &in, process); aerr != nil {
 		return aerr
 	}
-	next, changes := in.apply(*wo)
 	if len(changes) == 0 {
 		return a.writeWorkOrder(ctx, w, *wo)
 	}

@@ -77,6 +77,7 @@ type workOrder struct {
 	Fulfillment  string            `json:"fulfillment"`
 	Priority     string            `json:"priority"`
 	StatusReason *string           `json:"statusReason"`
+	ClosedShort  bool              `json:"closedShort"`
 	Overdue      bool              `json:"overdue"`
 }
 
@@ -122,9 +123,13 @@ func (s *shop) get(id string) (workOrder, string) {
 	return out, etag(r)
 }
 
-// act runs an action with the current ETag.
+// act runs an action with the current ETag. A nil map sends no body.
 func (s *shop) act(token, id, action string, body any) *apitest.Resp {
 	s.t.Helper()
+	// A nil map in an interface is not nil and would be sent as null.
+	if x, ok := body.(m); ok && x == nil {
+		body = nil
+	}
 	_, tag := s.get(id)
 	return s.do("POST", "/work-orders/"+id+"/"+action, token, body, apitest.IfMatch(tag))
 }
@@ -161,8 +166,10 @@ func (s *shop) inState(state string) string {
 	case "cancelled":
 		s.status(s.act(s.alice, id, "cancel", nil), 200)
 	case "completed":
-		// Nothing completes work yet, so the state is stored directly.
-		s.setStored(id, m{"status": "completed"})
+		accept()
+		records := "/work-orders/" + id + "/records"
+		s.status(s.do("POST", records, s.admin, m{"kind": "production", "quantity": 2}), 201)
+		s.status(s.do("POST", records, s.admin, m{"kind": "inspection", "passed": 2, "rework": 0, "scrapped": 0}), 201)
 	default:
 		s.t.Fatalf("state %q", state)
 	}

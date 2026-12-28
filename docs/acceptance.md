@@ -77,10 +77,24 @@ request and response of the API tests is validated against `api/openapi.yaml`.
 | Who may change which field when; no-op; stock text and keys; retired processes | `TestPatchWorkOrder` |
 | List filters, sorting by number and due date, paging, cursors | `TestListWorkOrders` |
 | Overdue changes at midnight in `TIMEZONE`; finished work is never overdue | `TestOverdueFollowsTheTimeZone` |
+| A field sent with its current value is no change in any state; the state is checked before a new process or stock part | `TestPatchOnlyRealChanges` |
 | Count formulas and stock keys | `TestComputeCounts`, `TestStockKey` (`internal/store/orders_test.go`) |
 
-Production and inspection records, closing short, reopening, totals, batch
-changes, grouping, workload, a parts catalog and outsourcing are not
+## Records, completion and totals
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| From intake to automatic completion, with the counts of every step; voiding resumes the work; record list and single record; history with automatic changes | `TestRecordsFromIntakeToCompletion` (`internal/api/records_test.go`) |
+| Parts awaiting inspection hold back completion; completion after a void; surplus production | `TestCompletionFollowsTheRecords` |
+| The first production record starts accepted work; outsourced work and work without a process are refused | `TestFirstProductionRecord` |
+| Field limits, fields of the other kind, order of checks | `TestRecordValidation` |
+| Who may report and void; a reporter without the role; records of another work order | `TestRecordPermissions` |
+| `If-Match` and reason of a void; repeated void; cancelled work; audit record | `TestVoidRecord` |
+| Closing short and reopening, their refusals and audit records | `TestCloseShortAndReopen` |
+| Fifty inspections at once never overdraw the parts awaiting inspection; production reported at once all counts | `TestConcurrentInspections`, `TestConcurrentProduction` |
+| Totals per item and revision; manual orders excluded; finished, cancelled and unfinished work | `TestWorkOrderTotals` |
+
+Batch changes, grouping, workload, a parts catalog and outsourcing are not
 implemented yet.
 
 ## Service

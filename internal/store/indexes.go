@@ -51,6 +51,9 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			{Keys: bson.D{{Key: "workOrderId", Value: 1}, {Key: "seq", Value: 1}},
 				Options: options.Index().SetUnique(true).SetName("workOrderId_seq_unique")},
 		}},
+		{s.Records(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "workOrderId", Value: 1}, {Key: "_id", Value: 1}}, Options: options.Index().SetName("workOrderId_id")},
+		}},
 		{s.IntakeRequests(), []mongo.IndexModel{
 			{Keys: bson.D{{Key: "system", Value: 1}, {Key: "requestId", Value: 1}},
 				Options: options.Index().SetUnique(true).SetName("system_requestId_unique")},

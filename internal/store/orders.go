@@ -182,10 +182,53 @@ const (
 	ActionResubmit = "resubmit"
 	ActionStart    = "start"
 	ActionCancel   = "cancel"
+
+	ActionCloseShort = "close_short"
+	ActionReopen     = "reopen"
+	ActionRecordAdd  = "record_add"
+	ActionRecordVoid = "record_void"
+	// ActionComplete and ActionResume are state changes the service makes
+	// after a record was added or voided.
+	ActionComplete = "complete"
+	ActionResume   = "resume"
 )
 
-// ObjectWorkOrder is the object type of an event about the work order itself.
-const ObjectWorkOrder = "work_order"
+// Object types of an event: about the work order itself, or about one of its
+// records.
+const (
+	ObjectWorkOrder       = "work_order"
+	ObjectWorkOrderRecord = "work_order_record"
+)
+
+// What a record reports.
+const (
+	RecordProduction = "production"
+	RecordInspection = "inspection"
+)
+
+// Record is one report of production or inspection. It is never changed or
+// deleted, only voided.
+type Record struct {
+	ID          string `bson:"_id"`
+	WorkOrderID string `bson:"workOrderId"`
+	// Seq orders the records of a work order: it is the Seq of the event of
+	// their creation.
+	Seq  int64  `bson:"seq"`
+	Kind string `bson:"kind"`
+	// Quantity is set for production; Passed, Rework and Scrapped are set for
+	// an inspection.
+	Quantity    *int      `bson:"quantity"`
+	Passed      *int      `bson:"passed"`
+	Rework      *int      `bson:"rework"`
+	Scrapped    *int      `bson:"scrapped"`
+	Note        string    `bson:"note"`
+	CreatedByID string    `bson:"createdById"`
+	CreatedAt   time.Time `bson:"createdAt"`
+	// The void fields are all nil until the record is voided.
+	VoidedByID *string    `bson:"voidedById"`
+	VoidedAt   *time.Time `bson:"voidedAt"`
+	VoidReason *string    `bson:"voidReason"`
+}
 
 // Change is one changed field of an event. Values are scalars or null.
 type Change struct {

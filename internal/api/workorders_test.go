@@ -411,3 +411,48 @@ func TestOverdueFollowsTheTimeZone(t *testing.T) {
 	at("2027-01-20T16:00:00Z")
 	check(true, 1)
 }
+
+// Only fields that really change are refused in a state that does not allow them.
+func TestPatchOnlyRealChanges(t *testing.T) {
+	t.Parallel()
+	s := newShop(t)
+	id := s.inState("in_progress")
+	_, tag := s.get(id)
+	unchanged := func(token, id, tag string, body m) {
+		t.Helper()
+		if r := s.status(s.patch(token, id, body), 200); etag(r) != tag {
+			t.Fatalf("%v: %s, want %s", body, etag(r), tag)
+		}
+	}
+	current := m{"quantity": 2, "note": "", "dueDate": nil, "part": m{"name": "Plate"}, "processId": s.milling,
+		"stockPartId": nil, "stockSpec": "", "stockSource": ""}
+	unchanged(s.alice, id, tag, current)
+	unchanged(s.boss, id, tag, m{"fulfillment": "in_house", "assigneeId": "mia", "machine": "", "priority": "normal"})
+	// Whether a field may be sent at all does not depend on its value.
+	s.code(s.patch(s.alice, id, m{"priority": "normal"}), 403, "forbidden")
+	// One real change among current values decides.
+	s.code(s.patch(s.boss, id, m{"priority": "high", "fulfillment": "outsourced"}), 409, "invalid_transition")
+	s.status(s.patch(s.boss, id, m{"priority": "high", "fulfillment": "in_house", "quantity": 2}), 200)
+
+	// The state is checked before the new process and stock part.
+	lathe := s.process("Lathe")
+	s.retire(lathe)
+	s.code(s.patch(s.alice, id, m{"processId": lathe}), 409, "invalid_transition")
+	s.code(s.patch(s.alice, id, m{"stockPartId": "p2"}), 409, "invalid_transition")
+	s.code(s.patch(s.boss, id, m{"processId": lathe}), 409, "process_unavailable")
+	s.code(s.patch(s.boss, id, m{"stockPartId": "p2"}), 503, "upstream_unavailable")
+
+	// Finished work, with a chosen stock part.
+	s.setStored(id, m{"status": "completed", "stockPartId": "p1", "stockSpec": "Tube", "stockKey": "part:p1"})
+	_, tag = s.get(id)
+	unchanged(s.boss, id, tag, m{"stockPartId": "p1", "priority": "high", "processId": s.milling})
+	unchanged(s.boss, id, tag, m{"stockSpec": "Tube"})
+	s.code(s.patch(s.boss, id, m{"stockPartId": "p2"}), 409, "invalid_transition")
+	s.code(s.patch(s.boss, id, m{"stockPartId": nil}), 409, "invalid_transition")
+
+	// The part of a sending system, sent as it is.
+	var o order
+	s.status(s.do("POST", intakePath, s.svc, intakeBody(intakeItem("i1"))), 201).Decode(t, &o)
+	part := o.WorkOrders[0].Part
+	unchanged(s.boss, o.WorkOrders[0].ID, `"1"`, m{"part": part})
+}
