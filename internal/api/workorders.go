@@ -94,7 +94,7 @@ type workOrderCursor struct {
 }
 
 // workOrderFilter turns the query into the clauses the work orders must match.
-func (a *App) workOrderFilter(q url.Values, p *auth.Principal) (bson.A, *httpx.APIError) {
+func (a *App) workOrderFilter(ctx context.Context, q url.Values, p *auth.Principal) (bson.A, error) {
 	and := bson.A{}
 	var fe httpx.FieldErrors
 	eq := func(field string, v any) { and = append(and, bson.M{field: v}) }
@@ -155,6 +155,16 @@ func (a *App) workOrderFilter(q url.Values, p *auth.Principal) (bson.A, *httpx.A
 			eq("stockKey", v)
 		}
 	}
+	if q.Has("outsourceJobId") {
+		if v := q.Get("outsourceJobId"); v == "none" {
+			eq("outsourceJobId", nil)
+		} else {
+			eq("outsourceJobId", v)
+		}
+	}
+	if q.Has("outsourceStage") {
+		fe.Add(enumError("outsourceStage", q.Get("outsourceStage"), store.Stages()...))
+	}
 	if q.Has("overdue") {
 		if q.Get("overdue") != "true" {
 			fe.Add(fieldErr("overdue", httpx.FieldInvalid, "Only true is supported."))
@@ -168,7 +178,38 @@ func (a *App) workOrderFilter(q url.Values, p *auth.Principal) (bson.A, *httpx.A
 		fe.Add(dateError("dueBefore", &v))
 		eq("dueDate", bson.M{"$lte": v})
 	}
-	return and, fe.Err()
+	if aerr := fe.Err(); aerr != nil {
+		return nil, aerr
+	}
+	// Only the job knows its stage.
+	if q.Has("outsourceStage") {
+		ids, err := a.outsourceJobIDs(ctx, q.Get("outsourceStage"))
+		if err != nil {
+			return nil, err
+		}
+		// A clause of its own, to combine with outsourceJobId.
+		eq("outsourceJobId", bson.M{"$in": ids})
+	}
+	return and, nil
+}
+
+// outsourceJobIDs are the ids of the jobs in the stage.
+func (a *App) outsourceJobIDs(ctx context.Context, stage string) (bson.A, error) {
+	cur, err := a.Store.OutsourceJobs().Find(ctx, bson.M{"stage": stage},
+		options.Find().SetProjection(bson.M{"_id": 1}))
+	if err != nil {
+		return nil, err
+	}
+	var jobs []store.OutsourceJob
+	if err := cur.All(ctx, &jobs); err != nil {
+		return nil, err
+	}
+	// $in needs an array, also when there is no such job.
+	ids := bson.A{}
+	for _, j := range jobs {
+		ids = append(ids, j.ID)
+	}
+	return ids, nil
 }
 
 func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
@@ -189,9 +230,9 @@ func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
 	if e := enumError("sort", order, sortNewest, sortDue); e != nil {
 		return httpx.InvalidRequest("Invalid request.", *e)
 	}
-	and, aerr := a.workOrderFilter(q, p)
-	if aerr != nil {
-		return aerr
+	and, err := a.workOrderFilter(ctx, q, p)
+	if err != nil {
+		return err
 	}
 	var c workOrderCursor
 	ok, aerr := httpx.DecodeCursor(page.Cursor, &c)

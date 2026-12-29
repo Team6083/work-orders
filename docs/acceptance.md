@@ -94,8 +94,27 @@ request and response of the API tests is validated against `api/openapi.yaml`.
 | Fifty inspections at once never overdraw the parts awaiting inspection; production reported at once all counts | `TestConcurrentInspections`, `TestConcurrentProduction` |
 | Totals per item and revision; manual orders excluded; finished, cancelled and unfinished work | `TestWorkOrderTotals` |
 
-Batch changes, grouping, workload, a parts catalog and outsourcing are not
-implemented yet.
+## Outsource jobs
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| Creating a job with and without work orders: defaults, field limits, history and audit record | `TestOutsourceJobCreate` (`internal/api/outsource_jobs_test.go`) |
+| Changing vendor, expected date, assignee and note; no-op; what cannot change once confirmed or over | `TestOutsourceJobPatch` |
+| Adding and removing work orders, their refusals and history | `TestOutsourceJobMembers` |
+| Who may do what, the assignee without `work_orders:manage` included | `TestOutsourceJobPermissions` |
+| Job list filters, sort orders, paging and progress; a job is overdue from midnight in `TIMEZONE` until everything is received | `TestListOutsourceJobs`, `TestOutsourceJobOverdue` |
+| Changing, returning and cancelling work orders that are in a job | `TestOutsourceWorkOrderActions` |
+| Work order list filters by job and stage, and the job shown on a work order | `TestOutsourceWorkOrderFilters` |
+| From a draft to a closed job | `TestOutsourceFromDraftToClosed` (`internal/api/outsource_flow_test.go`) |
+| Every stage that can be set, stage times and the refused moves | `TestOutsourceEveryStage`, `TestOutsourceStageRules` |
+| Confirming needs work orders with a process, and starts them | `TestOutsourceConfirmChecks` |
+| Going back before confirmation takes the start back; refused once parts were recorded | `TestOutsourceRevert` |
+| Receiving parts, all or nothing, and rework after inspection | `TestOutsourceReceiveAndRework`, `TestOutsourceReceiveRefusals` |
+| Voiding a record moves the stage back | `TestOutsourceVoidMovesStage` |
+| Cancelling a job releases its unfinished work orders | `TestOutsourceCancel` |
+| Receiving at once counts everything and leaves the stage consistent | `TestOutsourceConcurrentReceive` |
+
+Batch changes, grouping, workload and a parts catalog are not implemented yet.
 
 ## Service
 

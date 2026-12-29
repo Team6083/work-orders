@@ -267,8 +267,9 @@ type IntakeRequest struct {
 
 // Counter names; each counter numbers one kind of document.
 const (
-	CounterOrders     = "orders"
-	CounterWorkOrders = "workOrders"
+	CounterOrders        = "orders"
+	CounterWorkOrders    = "workOrders"
+	CounterOutsourceJobs = "outsourceJobs"
 )
 
 // ReserveNumbers takes n consecutive numbers from the counter and returns the

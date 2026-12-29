@@ -275,6 +275,51 @@ func (a *App) readWorkOrder(ctx context.Context, id string) (store.WorkOrder, er
 	return wo, err
 }
 
+// mayReport reports whether g allows a record of this kind for wo. Whoever
+// manages outsourced work may also record what arrived from the vendor.
+func mayReport(g authz.Grant, kind string, wo *store.WorkOrder) bool {
+	return g.Has(recordScope(kind)) || kind == store.RecordProduction &&
+		wo.Fulfillment == store.FulfillmentOutsourced && g.Has(authz.WorkOrdersManage)
+}
+
+// addRecord adds rec to wo, which was read in the transaction of ctx: it sets
+// the sequence number and time of rec, starts accepted work, counts, and writes
+// the work order, its events and the record. It returns the work order as
+// stored. The outsource job of wo, if any, is for the caller to lock and settle.
+func (a *App) addRecord(ctx context.Context, wo store.WorkOrder, rec *store.Record, sub string, t time.Time,
+) (store.WorkOrder, error) {
+	accepted := wo.Status == store.StatusAccepted && rec.Kind == store.RecordProduction
+	if !accepted && wo.Status != store.StatusInProgress {
+		return store.WorkOrder{}, errInvalidTransition()
+	}
+	rec.Seq, rec.CreatedAt = wo.EventSeq+1, t
+	events := []store.WorkOrderEvent{{
+		Actor: sub, Action: store.ActionRecordAdd, ObjectType: store.ObjectWorkOrderRecord, ObjectID: rec.ID,
+		Changes: recordFields(rec),
+	}}
+	// The first production record starts the work.
+	if accepted {
+		changes, aerr := takeUp(&wo, sub)
+		if aerr != nil {
+			return store.WorkOrder{}, aerr
+		}
+		changes = append([]store.Change{{Field: "status", From: wo.Status, To: store.StatusInProgress}}, changes...)
+		wo.Status = store.StatusInProgress
+		events = append(events, automaticEvent(wo.ID, sub, store.ActionStart, changes))
+	}
+	if aerr := count(&wo, rec, 1); aerr != nil {
+		return store.WorkOrder{}, aerr
+	}
+	events = append(events, settle(&wo, sub)...)
+	wo.UpdatedAt = t
+	saved, err := a.Store.SaveWorkOrder(ctx, wo, events...)
+	if err != nil {
+		return store.WorkOrder{}, err
+	}
+	_, err = a.Store.Records().InsertOne(ctx, *rec)
+	return saved, err
+}
+
 // createRecord takes no If-Match, so that people reporting at the same time do
 // not block each other: everything is checked against what the transaction
 // reads.
@@ -291,7 +336,7 @@ func (a *App) createRecord(w http.ResponseWriter, r *http.Request) error {
 	if e := in.kindError(); e != nil {
 		return httpx.InvalidRequest("Invalid request.", *e)
 	}
-	if !acc.Grant.Has(recordScope(*in.Kind)) {
+	if !mayReport(acc.Grant, *in.Kind, acc.WorkOrder) {
 		return errForbidden()
 	}
 	if aerr := in.check(); aerr != nil {
@@ -310,36 +355,25 @@ func (a *App) createRecord(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		accepted := wo.Status == store.StatusAccepted && draft.Kind == store.RecordProduction
-		if !accepted && wo.Status != store.StatusInProgress {
-			return errInvalidTransition()
+		if !mayReport(acc.Grant, draft.Kind, &wo) {
+			return errForbidden()
+		}
+		// The job is locked after the work order was read, which is as good as
+		// before: the transaction reads one snapshot, so a change of the job or
+		// its work orders committed since then makes the lock or a write fail,
+		// and the callback runs again.
+		var job store.OutsourceJob
+		if wo.OutsourceJobID != nil {
+			if job, err = a.Store.LockOutsourceJob(ctx, *wo.OutsourceJobID); err != nil {
+				return err
+			}
 		}
 		t := now()
 		rec = draft
-		rec.Seq, rec.CreatedAt = wo.EventSeq+1, t
-		events := []store.WorkOrderEvent{{
-			Actor: sub, Action: store.ActionRecordAdd, ObjectType: store.ObjectWorkOrderRecord, ObjectID: rec.ID,
-			Changes: recordFields(&rec),
-		}}
-		// The first production record starts the work.
-		if accepted {
-			changes, aerr := takeUp(&wo, sub)
-			if aerr != nil {
-				return aerr
-			}
-			changes = append([]store.Change{{Field: "status", From: wo.Status, To: store.StatusInProgress}}, changes...)
-			wo.Status = store.StatusInProgress
-			events = append(events, automaticEvent(wo.ID, sub, store.ActionStart, changes))
-		}
-		if aerr := count(&wo, &rec, 1); aerr != nil {
-			return aerr
-		}
-		events = append(events, settle(&wo, sub)...)
-		wo.UpdatedAt = t
-		if saved, err = a.Store.SaveWorkOrder(ctx, wo, events...); err != nil {
+		if saved, err = a.addRecord(ctx, wo, &rec, sub, t); err != nil || wo.OutsourceJobID == nil {
 			return err
 		}
-		_, err = a.Store.Records().InsertOne(ctx, rec)
+		_, err = a.settleJob(ctx, job, sub, t)
 		return err
 	})
 	if err != nil {
@@ -379,7 +413,13 @@ func (a *App) voidRecord(w http.ResponseWriter, r *http.Request) error {
 	var rec store.Record
 	var saved store.WorkOrder
 	var voided bool
-	err = a.Store.RunTx(ctx, func(ctx context.Context) error {
+	// Work that joins or leaves a job gets a new version, so the If-Match check
+	// inside covers a job id that changed since this read.
+	run := a.Store.RunTx
+	if acc.WorkOrder.OutsourceJobID != nil {
+		run = a.Store.RunTxRetrying
+	}
+	err = run(ctx, func(ctx context.Context) error {
 		voided = false
 		wo, err := a.readWorkOrder(ctx, found.WorkOrderID)
 		if err != nil {
@@ -399,6 +439,13 @@ func (a *App) voidRecord(w http.ResponseWriter, r *http.Request) error {
 		if !open {
 			return errInvalidTransition()
 		}
+		// Locking after the reads is safe for the reason given in createRecord.
+		var job store.OutsourceJob
+		if wo.OutsourceJobID != nil {
+			if job, err = a.Store.LockOutsourceJob(ctx, *wo.OutsourceJobID); err != nil {
+				return err
+			}
+		}
 		if aerr := count(&wo, &rec, -1); aerr != nil {
 			return aerr
 		}
@@ -414,7 +461,10 @@ func (a *App) voidRecord(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		voided = true
-		_, err = a.Store.Records().ReplaceOne(ctx, bson.M{"_id": rec.ID}, rec)
+		if _, err = a.Store.Records().ReplaceOne(ctx, bson.M{"_id": rec.ID}, rec); err != nil || wo.OutsourceJobID == nil {
+			return err
+		}
+		_, err = a.settleJob(ctx, job, sub, t)
 		return err
 	})
 	if err != nil {

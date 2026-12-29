@@ -54,7 +54,13 @@ func (a *App) perform(ctx context.Context, w http.ResponseWriter, acc *workOrder
 		x.next.StatusReason = nil
 	}
 	changes := append([]store.Change{{Field: "status", From: from, To: x.to}}, x.changes...)
-	saved, err := a.saveChange(ctx, acc.Principal, x.next, x.name, changes, x.reason)
+	jobID := x.next.OutsourceJobID
+	// Work nobody has started leaves its outsource job when it is returned or
+	// cancelled; started work stays in it.
+	if jobID != nil && from == store.StatusAccepted && (x.to == store.StatusReturned || x.to == store.StatusCancelled) {
+		changes = append(changes, detachWorkOrder(&x.next))
+	}
+	saved, err := a.saveChange(ctx, acc.Principal, jobID, x.next, x.name, changes, x.reason)
 	if err != nil {
 		return err
 	}

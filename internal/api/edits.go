@@ -171,6 +171,10 @@ func patchConflict(wo *store.WorkOrder, p *workOrderPatch, process *store.Proces
 	if p.newStockPart(wo) {
 		return errStockCatalog()
 	}
+	// Work in an outsource job has to be taken out of it first.
+	if f := p.Fulfillment.Value; wo.OutsourceJobID != nil && f != nil && *f == store.FulfillmentInHouse {
+		return errInvalidTransition()
+	}
 	return nil
 }
 
@@ -247,17 +251,44 @@ func (p *workOrderPatch) apply(wo store.WorkOrder) (store.WorkOrder, []store.Cha
 }
 
 // saveChange writes next, the new content of a work order, and one event of the
-// caller in one transaction. It returns the work order as stored.
-func (a *App) saveChange(ctx context.Context, p *auth.Principal, next store.WorkOrder, action string,
-	changes []store.Change, reason *string,
+// caller in one transaction. It returns the work order as stored. jobID is the
+// outsource job the work order was in, to be given when the change matters to
+// the job: its status or its membership changes. The job follows in the same
+// transaction.
+func (a *App) saveChange(ctx context.Context, p *auth.Principal, jobID *string, next store.WorkOrder,
+	action string, changes []store.Change, reason *string,
 ) (store.WorkOrder, error) {
-	next.UpdatedAt = now()
+	run := a.Store.RunTx
+	if jobID != nil {
+		// Losing the job to another of its work orders is no reason to fail.
+		run = a.Store.RunTxRetrying
+	}
 	var saved store.WorkOrder
-	err := a.Store.RunTx(ctx, func(ctx context.Context) error {
+	err := run(ctx, func(ctx context.Context) error {
+		t := now()
+		next.UpdatedAt = t
+		var job store.OutsourceJob
 		var err error
+		if jobID != nil {
+			if job, err = a.Store.LockOutsourceJob(ctx, *jobID); err != nil {
+				return err
+			}
+		}
 		saved, err = a.Store.SaveWorkOrder(ctx, next, store.WorkOrderEvent{
 			Actor: p.Sub, Action: action, ObjectType: store.ObjectWorkOrder, ObjectID: next.ID,
 			Changes: changes, Reason: reason,
+		})
+		if err != nil || jobID == nil {
+			return err
+		}
+		if next.OutsourceJobID != nil {
+			_, err = a.settleJob(ctx, job, p.Sub, t)
+			return err
+		}
+		job.UpdatedAt = t
+		_, err = a.Store.SaveOutsourceJob(ctx, job, store.OutsourceJobEvent{
+			Actor: p.Sub, Action: store.ActionUpdateWorkOrders,
+			Changes: []store.Change{memberChange(next.ID, nil)}, Automatic: true,
 		})
 		return err
 	})
@@ -298,7 +329,9 @@ func (a *App) updateWorkOrder(w http.ResponseWriter, r *http.Request) error {
 	if len(changes) == 0 {
 		return a.writeWorkOrder(ctx, w, *wo)
 	}
-	saved, err := a.saveChange(ctx, acc.Principal, next, store.ActionUpdate, changes, nil)
+	// Neither status nor counts can change here, so the job of the work order,
+	// if any, stays as it is.
+	saved, err := a.saveChange(ctx, acc.Principal, nil, next, store.ActionUpdate, changes, nil)
 	if err != nil {
 		return err
 	}

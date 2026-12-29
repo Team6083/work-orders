@@ -7,8 +7,9 @@ This repository contains only the API. The frontend lives in a separate reposito
 People enter orders by hand and other systems submit them. A shop accepts or
 returns each work order, records production and inspection, and the work order
 completes by itself once enough parts have passed. Roles are bound to Keycloak
-groups, realm roles, client roles or users. Outsourcing and a parts catalog for
-stock are not available yet.
+groups, realm roles, client roles or users. Accepted work can be grouped into
+outsource jobs for a vendor, followed from the first drawing to the parts
+received. A parts catalog for stock is not available yet.
 
 ## Try it locally
 

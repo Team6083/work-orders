@@ -19,16 +19,19 @@ info:
       and a server admin holds every scope on every workshop.
     * Checks run in this order: 401, 403 `missing_role`, 404 unknown workshop,
       403 `forbidden`, 404 unknown sub-resource (also one of another workshop),
-      `If-Match`, body validation, 409. Orders, work orders and records are 404
-      before 403.
-    * Processes, bindings, orders and work orders are versioned. Creates, reads
-      of one order or work order and updates return a strong `ETag` (for example
-      `"3"`); `PATCH`, `DELETE` and work order actions must send `If-Match`. A
+      `If-Match`, body validation, 409. Orders, work orders, records and
+      outsource jobs are 404 before 403.
+    * Processes, bindings, orders, work orders and outsource jobs are versioned.
+      Creates, reads of one order, work order or outsource job and updates return
+      a strong `ETag` (for example `"3"`); `PATCH`, `DELETE` and actions on a work
+      order or outsource job must send `If-Match`, except receiving. A
       missing header or `*` returns 428 `if_match_required`; a stale or weak tag
       returns 412 `version_conflict`; a malformed header returns 400
       `invalid_request` with `details.fields[].field` set to `If-Match`.
       Records have no version: adding one needs no `If-Match`, and voiding one
       needs the `ETag` of its work order.
+      The version of an outsource job also increases when work orders join or
+      leave it and when its stage changes by itself.
     * A modification that changes nothing is not written, does not bump the
       version and returns 200 with the unchanged `ETag`.
     * Request bodies are limited to 1 MiB (413 `payload_too_large`). Unknown body
@@ -58,6 +61,8 @@ tags:
     description: One thing to make, from submission to the end of work.
   - name: Records
     description: Reports of production and inspection, and the totals made from them.
+  - name: Outsource jobs
+    description: Batches of work orders made by one vendor.
 security:
   - bearerAuth: []
 paths:
@@ -600,6 +605,8 @@ paths:
         - {name: stockKey, in: query, required: false, description: "A `stockKey`, or `none` for no stock.", schema: {type: string}}
         - {name: machine, in: query, required: false, description: "Exact machine text.", schema: {type: string}}
         - {name: fulfillment, in: query, required: false, description: "Made in house or outsourced.", schema: {$ref: "#/components/schemas/Fulfillment"}}
+        - {name: outsourceJobId, in: query, required: false, description: "Work orders of this outsource job, or `none` for those in no job.", schema: {type: string}}
+        - {name: outsourceStage, in: query, required: false, description: "Work orders of outsource jobs in this stage.", schema: {$ref: "#/components/schemas/OutsourceStage"}}
         - {name: system, in: query, required: false, description: "Where the order came from.", schema: {$ref: "#/components/schemas/SourceSystem"}}
         - {name: projectKey, in: query, required: false, description: "Project of the sending system.", schema: {type: string}}
         - {name: itemId, in: query, required: false, description: "Item of the sending system.", schema: {type: string}}
@@ -679,7 +686,9 @@ paths:
         stock part again is no change. A new retired process is 409
         `process_unavailable` (`details.items` of `{id}`), removing the process of work
         in progress is 409 `process_required`, and a new `stockPartId` is 503
-        `upstream_unavailable`, as no parts catalog is connected.
+        `upstream_unavailable`, as no parts catalog is connected. Setting
+        `fulfillment` to `in_house` while the work order is in an outsource job is
+        409 `invalid_transition`; take it out of the job first.
 
         A request that changes nothing is not written, adds no history and returns 200
         with the unchanged `ETag`. Checks run in this order: 401, 403, 404, 403,
@@ -774,6 +783,10 @@ paths:
       description: |
         From `submitted` or `accepted` to `returned`. The reason becomes `statusReason`.
         Writes the audit record `work_order_return`.
+
+        Accepted work in an outsource job leaves the job: the `outsourceJobId` change
+        is part of the event of the work order, and the job gets an `automatic`
+        `update_work_orders`.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -894,6 +907,10 @@ paths:
         with an optional reason. From `accepted` or `in_progress` only
         `work_orders:manage` may, and a reason is required. Cancelled work cannot be
         restored. Writes the audit record `work_order_cancel`.
+
+        Cancelling `accepted` work in an outsource job takes it out of the job, as
+        `return` does. Work `in_progress` stays in its job, and the stage of the job
+        follows.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -966,7 +983,8 @@ paths:
       description: |
         From `in_progress` to `completed` with `closedShort` true. The reason becomes
         `statusReason`. Parts awaiting inspection are 409 `inspection_pending`. Writes
-        the audit record `work_order_close_short`.
+        the audit record `work_order_close_short`. The stage of its outsource job
+        follows.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -1010,7 +1028,8 @@ paths:
       description: |
         From `completed` back to `in_progress`, only for work orders with `closedShort`
         true. `closedShort` and `statusReason` are cleared; the reason is kept in the
-        history. Writes the audit record `work_order_reopen`.
+        history. Writes the audit record `work_order_reopen`. The stage of its
+        outsource job follows.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -1075,7 +1094,8 @@ paths:
       summary: Report production or inspection
       description: |
         `production` needs `work_orders:produce` and `inspection` needs
-        `work_orders:inspect`; `work_orders:manage` alone allows neither. No
+        `work_orders:inspect`. For `production` on outsourced work
+        `work_orders:manage` is enough too; otherwise it allows neither. No
         `If-Match`: reports made at the same time do not block each other, and all
         checks are made against the work order as stored when the record is written.
 
@@ -1095,7 +1115,8 @@ paths:
           awaits inspection.
 
         The history gets `record_add`, followed by an `automatic` `start` or
-        `complete` when the status changes. 503 is also the answer when concurrent
+        `complete` when the status changes. The stage of the outsource job of the
+        work order follows. 503 is also the answer when concurrent
         writes kept the record from being stored.
       requestBody:
         required: true
@@ -1175,6 +1196,7 @@ paths:
         `If-Match` and the body are still checked. A change writes the audit record
         `work_order_record_void`. The history gets `record_void` with the reason,
         followed by an `automatic` `resume` or `complete` when the status changes.
+        The stage of the outsource job of the work order follows.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -1237,6 +1259,420 @@ paths:
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthenticated"}
         "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs:
+    get:
+      tags: [Outsource jobs]
+      operationId: listOutsourceJobs
+      summary: List outsource jobs (`work_orders:view`)
+      description: |
+        All filters must hold. A cursor belongs to the sort order it came from; using
+        it with another one is 400. Items have no `workOrders`.
+
+        * `newest` (default): by `no`, from high to low.
+        * `expected`: by `expectedAt`, early first and without a date last, then by `no`.
+
+        A job is overdue when its `expectedAt` is before today in the configured
+        `TIMEZONE` and its stage is not `received`, `closed` or `cancelled`.
+      parameters:
+        - {name: stage, in: query, required: false, description: "One or more stages, comma separated.", style: form, explode: false, schema: {type: array, items: {$ref: "#/components/schemas/OutsourceStage"}}}
+        - {name: assignee, in: query, required: false, description: "A user id, or `me`.", schema: {type: string}}
+        - {name: overdue, in: query, required: false, description: "Only overdue jobs.", schema: {type: string, enum: ["true"]}}
+        - {name: sort, in: query, required: false, description: "Sort order.", schema: {type: string, enum: [newest, expected], default: newest}}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of outsource jobs. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJobPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    post:
+      tags: [Outsource jobs]
+      operationId: createOutsourceJob
+      summary: Create an outsource job (`work_orders:manage`)
+      description: |
+        Needs `work_orders:manage` on the workshop. The job starts in `draft`. An
+        omitted `assigneeId` makes the caller the assignee, null leaves the job
+        without one. `workOrderIds` follow the rules of
+        `POST /outsource-jobs/{id}/work-orders` for added work orders; their errors
+        name `workOrderIds[n]`. The job and its work orders are written together or
+        not at all.
+
+        The history gets `create`. Writes the audit record `outsource_job_create`.
+        503 is also the answer when concurrent writes kept the job from being stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OutsourceJobCreate"}
+      responses:
+        "201":
+          description: Created.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            Location: {$ref: "#/components/headers/Location"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJob"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`: a work order is not `accepted` or is in another job (`details.items` of `{id, code}`, all of them)."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs/{id}:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    get:
+      tags: [Outsource jobs]
+      operationId: getOutsourceJob
+      summary: One outsource job with its work orders (`work_orders:view`)
+      description: |
+        `workOrders` holds all of them, by `no` from low to high.
+
+        From `confirmed` on, the stage also follows the work orders, after every
+        change of their status or counts and of which ones the job has:
+
+        * all of them completed or cancelled: `closed`;
+        * otherwise, no unfinished one has `counts.remaining` above 0: `received`;
+        * otherwise a job that was `received` or `closed` goes back to `making`, and
+          any other stage stays.
+
+        The history of the job gets an `automatic` `set_stage` for such a change.
+      responses:
+        "200":
+          description: The outsource job.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJob"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+    patch:
+      tags: [Outsource jobs]
+      operationId: updateOutsourceJob
+      summary: Change an outsource job (`work_orders:manage`, partly its assignee)
+      description: |
+        Needs `work_orders:manage`. The assignee of the job may without it send
+        `note` and `expectedAt` only; any other field sent is 403, whatever its value.
+        `vendor` is replaced as a whole.
+
+        409 `invalid_transition`: changing `vendor.name` once the job is `confirmed`
+        or later, and any change of a `closed` or `cancelled` job.
+
+        A request that changes nothing is not written, adds no history and returns 200
+        with the unchanged `ETag`, in every stage. Checks run in this order: 401, 403,
+        404, 403, `If-Match`, field values (400), 409; malformed JSON and unknown
+        fields are reported before `If-Match`, as permission depends on the fields
+        sent. A change gets `update` in the history.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OutsourceJobPatch"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJob"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs/{id}/set-stage:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Outsource jobs]
+      operationId: setOutsourceJobStage
+      summary: Move an outsource job to another stage
+      description: |
+        The target decides the permission, so the body is read before it is checked:
+        `material_sent`, `making` and `ready` need `work_orders:produce` or
+        `work_orders:manage`, the other stages `work_orders:manage`. `received`,
+        `closed` and `cancelled` cannot be set.
+
+        Sending the current stage changes no stage. An `expectedAt` that differs is
+        then recorded as `update`, and needs `work_orders:manage` or being the
+        assignee of the job (403). A request that changes nothing returns 200 with the
+        unchanged `ETag`, in every stage.
+
+        409 `invalid_transition`: any change of a job that is `received`, `closed` or
+        `cancelled`, or a move from a stage before `confirmed` to one after it.
+
+        * To `confirmed` from before it: 409 `job_empty` without work orders, and 409
+          `process_required` with `details.items` of `{id, code}` for every work order
+          without a process. Each work order becomes `in_progress`, loses its
+          `statusReason`, gets the assignee of the job when it has none, and has an
+          `automatic` `start` in its history. The job gets `confirm`. Writes the audit
+          record `outsource_job_confirm`.
+        * From `confirmed` or later to before it: 409 `invalid_transition` when a work
+          order has records that are not voided or is completed. Unfinished work
+          orders go back to `accepted` with an `automatic` `revert`; cancelled ones
+          leave the job with an `automatic` `update`. The job gets `revert`. Writes the
+          audit record `outsource_job_revert`.
+        * Any other move gets `set_stage`.
+
+        `stageTimes` keeps the time a stage was first reached; going back clears the
+        times of the later stages. A changed `expectedAt` is part of the same event.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OutsourceJobSetStage"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJob"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`, `job_empty` or `process_required`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs/{id}/work-orders:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Outsource jobs]
+      operationId: updateOutsourceJobWorkOrders
+      summary: Add and remove work orders (`work_orders:manage`)
+      description: |
+        Adding a member and removing a work order that is not one change nothing, and
+        a request that changes nothing returns 200 with the unchanged `ETag`, in every
+        stage. An unknown work order, or one of another workshop, is 400 `not_found`
+        on `add[n]` or `remove[n]`; an id repeated in or across the lists is 400
+        `duplicate`.
+
+        409 `invalid_transition` for a real change once the job is `confirmed` or
+        later, or `cancelled`; when an added work order is not `accepted` or is in
+        another job (`details.items` of `{id, code}`, all of them); and when the job
+        would hold more than 100 work orders.
+
+        An added work order becomes `outsourced`, and a removed one stays so. Each
+        gets an `automatic` `update` in its history, and the job gets
+        `update_work_orders` with one `workOrderIds` change per work order.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OutsourceJobWorkOrders"}
+      responses:
+        "200":
+          description: Updated, or unchanged.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJob"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs/{id}/receive:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Outsource jobs]
+      operationId: receiveOutsourceJob
+      summary: Record parts received from the vendor (`work_orders:produce` or `work_orders:manage`)
+      description: |
+        Adds one production record per item, as `POST /work-orders/{id}/records`
+        does, all or none. The stage of the job follows. No `If-Match`.
+
+        A work order that is not in this job is 400 `not_found` and a repeated one 400
+        `duplicate`, both on `items[n].workOrderId`. 409 `invalid_transition` before
+        `confirmed`, when the job is `closed` or `cancelled`, and when a work order is
+        not `in_progress` (`details.items` of `{id, code}`). 503 is also the answer
+        when concurrent writes kept the records from being stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OutsourceJobReceive"}
+      responses:
+        "201":
+          description: The new records and the job. Neither `Location` nor `ETag`.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJobReceived"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs/{id}/cancel:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    post:
+      tags: [Outsource jobs]
+      operationId: cancelOutsourceJob
+      summary: Cancel an outsource job (`work_orders:manage`)
+      description: |
+        The body may be left out. A reason is required once the job is `confirmed` or
+        later and not `closed` (400).
+
+        409 `invalid_transition` when the job is `closed` or `cancelled`, or a work
+        order has records that are not voided or is completed. Unfinished work orders
+        leave the job, going back to `accepted` if they were `in_progress`, with an
+        `automatic` `revert` or `update` in their history; cancelled ones stay.
+
+        The job gets `cancel` with the reason. Writes the audit record
+        `outsource_job_cancel`.
+      parameters:
+        - {$ref: "#/components/parameters/IfMatch"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CancelRequest"}
+      responses:
+        "200":
+          description: The cancelled job.
+          headers:
+            ETag: {$ref: "#/components/headers/ETag"}
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJob"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412": {$ref: "#/components/responses/PreconditionFailed"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428": {$ref: "#/components/responses/PreconditionRequired"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /outsource-jobs/{id}/events:
+    parameters:
+      - {$ref: "#/components/parameters/Id"}
+    get:
+      tags: [Outsource jobs]
+      operationId: listOutsourceJobEvents
+      summary: History of an outsource job, newest first (`work_orders:view`)
+      description: |
+        One entry for the creation and one for every change.
+      parameters:
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of events. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OutsourceJobEventPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
@@ -1380,8 +1816,8 @@ components:
     ServiceUnavailable:
       description: |
         `upstream_unavailable`: the identity provider cannot be reached and no
-        signing keys are cached. Where orders and work orders are written, also
-        that concurrent writes kept the request from finishing, or that a stock
+        signing keys are cached. Where orders, work orders and outsource jobs are
+        written, also that concurrent writes kept the request from finishing, or that a stock
         part was chosen while no parts catalog is connected.
       content:
         application/json:
@@ -1610,7 +2046,8 @@ components:
             `if_match_required`, `internal_error`, `upstream_unavailable`.
             Business: `process_exists`, `binding_exists`, `invalid_transition`,
             `outsource_job_required`, `process_required`, `process_unavailable`,
-            `request_conflict`, `exceeds_awaiting`, `inspection_pending`.
+            `request_conflict`, `exceeds_awaiting`, `inspection_pending`,
+            `job_empty`.
         message: {type: string, description: English fallback text; never contains internal details.}
         details:
           type: object
@@ -1870,7 +2307,7 @@ components:
       properties:
         id: {type: string}
         "no": {type: integer}
-        stage: {type: string}
+        stage: {$ref: "#/components/schemas/OutsourceStage"}
         vendorName: {type: string}
         expectedAt: {$ref: "#/components/schemas/NullableDate"}
     WorkOrder:
@@ -1900,7 +2337,7 @@ components:
         machine: {type: string}
         fulfillment: {$ref: "#/components/schemas/Fulfillment"}
         outsourceJob:
-          description: Currently always null.
+          description: The outsource job the work order is in.
           anyOf:
             - {$ref: "#/components/schemas/OutsourceJobRef"}
             - {type: "null"}
@@ -1928,7 +2365,7 @@ components:
       type: object
       required: [field, from, to]
       properties:
-        field: {type: string, description: "A field of the work order, such as `status` or `part.name`, or of the record in record events."}
+        field: {type: string, description: "A field of the work order, such as `status` or `part.name`, of the record in record events, or of the outsource job in its events."}
         from: {description: "The earlier value, null when there was none."}
         to: {description: "The new value, null when removed."}
     Event:
@@ -1937,7 +2374,7 @@ components:
       properties:
         id: {type: string}
         workOrderId: {type: string}
-        action: {type: string, description: "`create`, `update`, `accept`, `return`, `resubmit`, `start`, `cancel`, `close_short`, `reopen`, `record_add`, `record_void`, `complete` or `resume`; more may follow."}
+        action: {type: string, description: "`create`, `update`, `accept`, `return`, `resubmit`, `start`, `cancel`, `close_short`, `reopen`, `record_add`, `record_void`, `complete`, `resume` or `revert`; more may follow."}
         objectType: {type: string, description: "`work_order` or `work_order_record`; more may follow."}
         objectId: {type: string}
         at: {type: string, format: date-time}
@@ -2032,3 +2469,174 @@ components:
         items:
           type: array
           items: {$ref: "#/components/schemas/WorkOrderTotal"}
+    OutsourceStage:
+      type: string
+      description: In the order a job goes through them; `cancelled` is outside of that order.
+      enum: [draft, design_sent, quoted, confirmed, material_sent, making, ready, received, closed, cancelled]
+    Vendor:
+      type: object
+      required: [name, contact]
+      properties:
+        name: {type: string}
+        contact: {type: string}
+    VendorInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 100, description: No leading or trailing whitespace.}
+        contact: {type: string, maxLength: 200, default: ""}
+    StageTimes:
+      type: object
+      description: When the job reached its stages; null for skipped ones and those after the current one.
+      required: [designSentAt, quotedAt, confirmedAt, materialSentAt, startedAt, readyAt, receivedAt]
+      properties:
+        designSentAt: {type: [string, "null"], format: date-time}
+        quotedAt: {type: [string, "null"], format: date-time}
+        confirmedAt: {type: [string, "null"], format: date-time}
+        materialSentAt: {type: [string, "null"], format: date-time}
+        startedAt: {type: [string, "null"], format: date-time}
+        readyAt: {type: [string, "null"], format: date-time}
+        receivedAt: {type: [string, "null"], format: date-time}
+    OutsourceProgress:
+      type: object
+      required: [total, completed, cancelled, remaining]
+      properties:
+        total: {type: integer}
+        completed: {type: integer}
+        cancelled: {type: integer}
+        remaining: {type: integer, description: The sum of `counts.remaining` of the unfinished work orders.}
+    OutsourceJobSummary:
+      type: object
+      required: [id, workshop, "no", vendor, stage, expectedAt, stageTimes, assignee, note, overdue, progress, version, createdBy, createdAt, updatedAt]
+      properties:
+        id: {type: string}
+        workshop: {type: string, description: Workshop key.}
+        "no": {type: integer, description: Running number of the outsource job.}
+        vendor: {$ref: "#/components/schemas/Vendor"}
+        stage: {$ref: "#/components/schemas/OutsourceStage"}
+        expectedAt: {$ref: "#/components/schemas/NullableDate"}
+        stageTimes: {$ref: "#/components/schemas/StageTimes"}
+        assignee:
+          anyOf:
+            - {$ref: "#/components/schemas/Actor"}
+            - {type: "null"}
+        note: {type: string}
+        overdue: {type: boolean}
+        progress: {$ref: "#/components/schemas/OutsourceProgress"}
+        version: {type: integer}
+        createdBy: {$ref: "#/components/schemas/Actor"}
+        createdAt: {type: string, format: date-time}
+        updatedAt: {type: string, format: date-time}
+    OutsourceJob:
+      allOf:
+        - {$ref: "#/components/schemas/OutsourceJobSummary"}
+        - type: object
+          required: [workOrders]
+          properties:
+            workOrders:
+              type: array
+              maxItems: 100
+              items: {$ref: "#/components/schemas/WorkOrder"}
+    OutsourceJobPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/OutsourceJobSummary"}
+        nextCursor: {type: string, description: Absent on the last page.}
+    OutsourceJobCreate:
+      type: object
+      additionalProperties: false
+      required: [vendor]
+      properties:
+        vendor: {$ref: "#/components/schemas/VendorInput"}
+        workOrderIds:
+          type: array
+          maxItems: 100
+          items: {type: string}
+        expectedAt: {$ref: "#/components/schemas/NullableDate"}
+        assigneeId: {type: [string, "null"], description: "A known user, or null for nobody; the caller when omitted."}
+        note: {type: string, maxLength: 2000}
+        workshop: {type: string, description: Workshop key; the default workshop when omitted.}
+    OutsourceJobPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        vendor: {$ref: "#/components/schemas/VendorInput"}
+        expectedAt: {$ref: "#/components/schemas/NullableDate"}
+        assigneeId: {type: [string, "null"], description: "A known user, or null to unassign."}
+        note: {type: string, maxLength: 2000}
+    OutsourceJobSetStage:
+      type: object
+      additionalProperties: false
+      required: [stage]
+      properties:
+        stage: {type: string, enum: [draft, design_sent, quoted, confirmed, material_sent, making, ready]}
+        expectedAt: {$ref: "#/components/schemas/NullableDate"}
+    OutsourceJobWorkOrders:
+      type: object
+      additionalProperties: false
+      properties:
+        add:
+          type: array
+          maxItems: 100
+          items: {type: string}
+        remove:
+          type: array
+          maxItems: 100
+          items: {type: string}
+    OutsourceJobReceive:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/ReceiveItem"}
+    ReceiveItem:
+      type: object
+      additionalProperties: false
+      required: [workOrderId, quantity]
+      properties:
+        workOrderId: {type: string}
+        quantity: {$ref: "#/components/schemas/Quantity"}
+        note: {type: string, maxLength: 2000}
+    OutsourceJobReceived:
+      type: object
+      required: [items, outsourceJob]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/Record"}
+        outsourceJob: {$ref: "#/components/schemas/OutsourceJob"}
+    OutsourceJobEvent:
+      type: object
+      required: [id, outsourceJobId, action, objectType, objectId, at, actor, changes, reason, automatic]
+      properties:
+        id: {type: string}
+        outsourceJobId: {type: string}
+        action: {type: string, description: "`create`, `update`, `set_stage`, `confirm`, `revert`, `update_work_orders` or `cancel`; more may follow."}
+        objectType: {type: string, description: "`outsource_job`; more may follow."}
+        objectId: {type: string}
+        at: {type: string, format: date-time}
+        actor: {$ref: "#/components/schemas/Actor"}
+        changes:
+          type: array
+          items: {$ref: "#/components/schemas/EventChange"}
+        reason: {type: [string, "null"]}
+        automatic: {type: boolean, description: True when the service made the change by itself.}
+    OutsourceJobEventPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/OutsourceJobEvent"}
+        nextCursor: {type: string, description: Absent on the last page.}

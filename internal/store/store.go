@@ -31,6 +31,9 @@ const (
 	CollRecords         = "workOrderRecords"
 	CollIntakeRequests  = "intakeRequests"
 	CollCounters        = "counters"
+
+	CollOutsourceJobs      = "outsourceJobs"
+	CollOutsourceJobEvents = "outsourceJobEvents"
 )
 
 // Store is a handle on one MongoDB database.
@@ -87,6 +90,14 @@ func (s *Store) IntakeRequests() *mongo.Collection { return s.db.Collection(Coll
 
 // Counters returns the collection of running numbers.
 func (s *Store) Counters() *mongo.Collection { return s.db.Collection(CollCounters) }
+
+// OutsourceJobs returns the outsource jobs collection.
+func (s *Store) OutsourceJobs() *mongo.Collection { return s.db.Collection(CollOutsourceJobs) }
+
+// OutsourceJobEvents returns the collection of outsource job history.
+func (s *Store) OutsourceJobEvents() *mongo.Collection {
+	return s.db.Collection(CollOutsourceJobEvents)
+}
 
 // Ping checks that the primary is reachable.
 func (s *Store) Ping(ctx context.Context) error {

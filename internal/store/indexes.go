@@ -46,6 +46,16 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			{Keys: bson.D{{Key: "requesterId", Value: 1}}, Options: options.Index().SetName("requesterId")},
 			{Keys: bson.D{{Key: "assigneeId", Value: 1}}, Options: options.Index().SetName("assigneeId")},
 			{Keys: bson.D{{Key: "dueSort", Value: 1}, {Key: "no", Value: 1}}, Options: options.Index().SetName("dueSort_no")},
+			{Keys: bson.D{{Key: "outsourceJobId", Value: 1}}, Options: options.Index().SetName("outsourceJobId")},
+		}},
+		{s.OutsourceJobs(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "no", Value: 1}}, Options: options.Index().SetUnique(true).SetName("no_unique")},
+			{Keys: bson.D{{Key: "workshopId", Value: 1}, {Key: "stage", Value: 1}}, Options: options.Index().SetName("workshopId_stage")},
+			{Keys: bson.D{{Key: "expectedSort", Value: 1}, {Key: "no", Value: 1}}, Options: options.Index().SetName("expectedSort_no")},
+		}},
+		{s.OutsourceJobEvents(), []mongo.IndexModel{
+			{Keys: bson.D{{Key: "outsourceJobId", Value: 1}, {Key: "seq", Value: 1}},
+				Options: options.Index().SetUnique(true).SetName("outsourceJobId_seq_unique")},
 		}},
 		{s.WorkOrderEvents(), []mongo.IndexModel{
 			{Keys: bson.D{{Key: "workOrderId", Value: 1}, {Key: "seq", Value: 1}},
@@ -66,7 +76,7 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 	}
 	// The counters exist before the first transaction uses them: concurrent
 	// transactions cannot safely create the same document.
-	for _, id := range []string{CounterOrders, CounterWorkOrders} {
+	for _, id := range []string{CounterOrders, CounterWorkOrders, CounterOutsourceJobs} {
 		_, err := s.Counters().UpdateOne(ctx, bson.M{"_id": id},
 			bson.M{"$setOnInsert": bson.M{"seq": int64(0)}}, options.UpdateOne().SetUpsert(true))
 		if err != nil && !IsDuplicateKey(err) {

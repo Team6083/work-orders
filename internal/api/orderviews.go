@@ -110,7 +110,7 @@ type workOrderView struct {
 	StockSource string      `json:"stockSource"`
 	Machine     string      `json:"machine"`
 	Fulfillment string      `json:"fulfillment"`
-	// OutsourceJob is null until there are outsource jobs.
+	// OutsourceJob is null for work that is in no outsource job.
 	OutsourceJob *outsourceJobRef `json:"outsourceJob"`
 	Assignee     *actorView       `json:"assignee"`
 	Priority     string           `json:"priority"`
@@ -158,8 +158,8 @@ func (a *App) workshopKeys(ctx context.Context, ids map[string]bool) (map[string
 }
 
 // workOrderViews builds the responses for wos with one read each of users,
-// processes, orders and workshops. have are orders already loaded, which are
-// not read again; the users moreUsers are read along.
+// processes, orders, outsource jobs and workshops. have are orders already
+// loaded, which are not read again; the users moreUsers are read along.
 func (a *App) workOrderViews(ctx context.Context, wos []store.WorkOrder, have []store.Order, moreUsers ...string) ([]workOrderView, knownUsers, error) {
 	orders := map[string]store.Order{}
 	for _, o := range have {
@@ -167,7 +167,11 @@ func (a *App) workOrderViews(ctx context.Context, wos []store.WorkOrder, have []
 	}
 	userIDs := moreUsers
 	orderIDs, processIDs, workshopIDs := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	jobIDs := map[string]bool{}
 	for _, w := range wos {
+		if w.OutsourceJobID != nil {
+			jobIDs[*w.OutsourceJobID] = true
+		}
 		userIDs = append(userIDs, w.RequesterID)
 		if w.AssigneeID != nil {
 			userIDs = append(userIDs, *w.AssigneeID)
@@ -195,6 +199,14 @@ func (a *App) workOrderViews(ctx context.Context, wos []store.WorkOrder, have []
 	for _, p := range ps {
 		names[p.ID] = p.Name
 	}
+	foundJobs, err := findByIDs[store.OutsourceJob](ctx, a.Store.OutsourceJobs(), jobIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	jobs := map[string]*outsourceJobRef{}
+	for _, j := range foundJobs {
+		jobs[j.ID] = &outsourceJobRef{ID: j.ID, No: j.No, Stage: j.Stage, VendorName: j.Vendor.Name, ExpectedAt: j.ExpectedAt}
+	}
 	keys, err := a.workshopKeys(ctx, workshopIDs)
 	if err != nil {
 		return nil, nil, err
@@ -217,6 +229,9 @@ func (a *App) workOrderViews(ctx context.Context, wos []store.WorkOrder, have []
 		}
 		if w.ProcessID != nil {
 			v.Process = &processRef{ID: *w.ProcessID, Name: names[*w.ProcessID]}
+		}
+		if w.OutsourceJobID != nil {
+			v.OutsourceJob = jobs[*w.OutsourceJobID]
 		}
 		if w.AssigneeID != nil {
 			actor := us.actor(*w.AssigneeID)
