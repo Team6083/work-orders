@@ -205,7 +205,7 @@ func TestOutsourceJobCreate(t *testing.T) {
 	}
 
 	// Nothing is written by a refused request.
-	jobs, jobEvents, woEvents := s.count("outsourceJobs"), s.count("outsourceJobEvents"), s.count("workOrderEvents")
+	jobs, jobEvents := s.count("outsourceJobs"), s.count("outsourceJobEvents")
 	bad := func(body m, field, code string) {
 		t.Helper()
 		s.fieldError(s.do("POST", jobsPath, s.boss, body, apitest.InvalidRequest()), field, code)
@@ -233,7 +233,7 @@ func TestOutsourceJobCreate(t *testing.T) {
 		400, "invalid_request")
 
 	submitted := s.order(s.alice, "s", item("Plate")).WorkOrders[0].ID
-	woEvents = s.count("workOrderEvents")
+	woEvents := s.count("workOrderEvents")
 	r = s.code(s.do("POST", jobsPath, s.boss,
 		m{"vendor": vendor("Acme"), "workOrderIds": []string{ids[2], submitted, ids[0]}}), 409, "invalid_transition")
 	s.wantStrings("refused", refusedItems(t, r),
