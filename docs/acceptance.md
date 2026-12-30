@@ -143,7 +143,7 @@ request and response of the API tests is validated against `api/openapi.yaml`.
 
 | Behaviour | Tests (file) |
 | --- | --- |
-| A chosen part gives `stockSpec` its name and keeps it when partbook changes; text replaces it; the current part is not read again; each part of a submission is read once; a repeated intake reads none | `TestChooseStockPart` (`internal/api/stock_test.go`) |
+| A chosen part gives `stockSpec` its name and keeps it when partbook changes; other text replaces it, the same text changes nothing; the current part is not read again; each part of a submission is read once; a repeated intake reads none | `TestChooseStockPart` (`internal/api/stock_test.go`) |
 | Unknown is 400 `not_found`, inactive 409 `stock_unavailable`, both id and text 400, and nothing is written | `TestStockPartRefused` |
 | While partbook fails or is slow, searching and choosing are 503 or 504 and other work goes on; no secret or upstream text is passed on or logged | `TestStockPartsWhilePartbookFails` |
 | Search, paging, cursors, query limits and the category setting | `TestListStockParts`, `TestStockCategory`, `TestSearch` (`internal/partbook/client_test.go`) |

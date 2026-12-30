@@ -90,6 +90,18 @@ func TestChooseStockPart(t *testing.T) {
 		t.Fatalf("%d calls", pb.TotalCalls())
 	}
 
+	// Text equal to the current name is no change: the part stays chosen.
+	before, tag := s.get(id)
+	events := len(s.events(id))
+	r := s.status(s.patch(s.alice, id, m{"stockSpec": "PC sheet"}), 200)
+	r.Decode(t, &w)
+	wantStock(t, w, "p1", "PC sheet", "part:p1")
+	after, _ := s.get(id)
+	wantStock(t, after, "p1", "PC sheet", "part:p1")
+	if etag(r) != tag || after.Version != before.Version || len(s.events(id)) != events {
+		t.Fatalf("version %d, want %d; %d events, want %d", after.Version, before.Version, len(s.events(id)), events)
+	}
+
 	s.status(s.patch(s.alice, id, m{"stockSpec": "3 mm PC"}), 200).Decode(t, &w)
 	wantStock(t, w, "", "3 mm PC", "text:3mmpc")
 	s.status(s.patch(s.alice, id, m{"stockPartId": "p2"}), 200).Decode(t, &w)
