@@ -28,13 +28,18 @@ Formats:
 | `ADMIN_ROLES` | none | yes | role list with at least one entry | Server administrators: every scope on every workshop. |
 | `INTAKE_ROLES` | unset (nobody) | no | role list | Roles of the service accounts that may submit orders with `POST /api/v1/intake/work-orders`, for example `work-orders-api:intake`. Unset: the service starts, logs that no system may submit orders, and the endpoint always answers 403. Neither `ADMIN_ROLES` nor role bindings grant it. |
 | `TIMEZONE` | `Asia/Taipei` | no | IANA time zone name | Time zone that decides what day it is when telling whether work is overdue. An unknown name stops the start. The zone database is built into the program. |
+| `PARTBOOK_BASE_URL` | unset (off) | no | `http(s)` URL | Root URL of partbook, without `/api/v1`, credentials, query or fragment. Unset: the service starts, logs that choosing stock parts is off, `stockPartsEnabled` is false, and searching or choosing a stock part is 503. |
+| `PARTBOOK_TIMEOUT` | `5s` | no | positive duration | The total time one request may spend on partbook, the access token and every lookup included. It is not a limit per call. Running out is 504 `upstream_timeout`. |
+| `PARTBOOK_STOCK_CATEGORY_ID` | unset (all) | no | partbook category id | The search of stock parts finds only this category and its subcategories. It does not limit which `stockPartId` may be chosen. |
+| `OIDC_SERVICE_CLIENT_ID` | none | with `PARTBOOK_BASE_URL` | string | Client that reads partbook with the client credentials grant at the token endpoint of `OIDC_ISSUER`. |
+| `OIDC_SERVICE_CLIENT_SECRET` | none | with `PARTBOOK_BASE_URL` | string | Its secret. Only whether it is set is logged. |
 | `CORS_ALLOWED_ORIGINS` | unset (CORS off) | no | list of origins, each `https://host[:port]` style with no path | Exact-match allowed origins. Set only when the frontend is served from a different origin. |
 
 ## Notes
 
 * The business API and the ops server are separate listeners. Do not expose the
   ops port through an ingress.
-* `/readyz` checks MongoDB only, not the identity provider.
+* `/readyz` checks MongoDB only, not the identity provider and not partbook.
 * Responses carry `X-App-Version` and `X-App-Commit`; these come from the build
   (`-ldflags "-X main.version=... -X main.commit=..."`), not from the environment.
 * Keycloak setup is described in [keycloak.md](keycloak.md).

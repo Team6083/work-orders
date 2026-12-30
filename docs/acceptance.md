@@ -114,7 +114,41 @@ request and response of the API tests is validated against `api/openapi.yaml`.
 | Cancelling a job releases its unfinished work orders | `TestOutsourceCancel` |
 | Receiving at once counts everything and leaves the stage consistent | `TestOutsourceConcurrentReceive` |
 
-Batch changes, grouping, workload and a parts catalog are not implemented yet.
+## Batch changes
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| Setting the same values on several work orders: one history entry each, no audit record, the answer in request order | `TestBatchUpdateAssigns` (`internal/api/batch_test.go`) |
+| A work order that already has the values is not written and keeps its version | `TestBatchUpdateLeavesUnchangedWork` |
+| Accepting several work orders, with and without values to set; one audit record each | `TestBatchAccept` |
+| One stale version or one finished work order stops the whole batch | `TestBatchAllOrNothing` |
+| Every problem item is listed, and the answer is the strongest of the problems | `TestBatchProblemPrecedence` |
+| Item count, ids, the fields that can be set and their values | `TestBatchValidation` |
+| `work_orders:manage` in the workshop of every work order | `TestBatchPermissions` |
+| A retired process can be kept but not newly chosen | `TestBatchProcesses` |
+| Choosing a stock part without a parts catalog writes nothing | `TestBatchWithoutCatalog` |
+| Of two batches on the same work orders exactly one is written | `TestConcurrentBatches` |
+
+## Scheduling
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| `sort=urgent`: overdue work first, then priority, due date and number; only unfinished work without `status`; pages without gaps or repeats | `TestUrgentSort` (`internal/api/scheduling_test.go`) |
+| Pages of an urgent list keep the date of the first page; unusable cursors are 400 | `TestUrgentSortKeepsItsDate`, `TestUrgentCursorIsChecked` |
+| Groups by process and stock: spellings of one stock, listing a group, `none`, default and given statuses, order | `TestWorkOrderGroups`, `TestWorkOrderGroupOrder` |
+| Workload follows assignment, completion and cancelling; unassigned work | `TestAssigneeWorkload` |
+| Stock text suggestions: normalised prefix, special characters, newest spelling, order, limit, catalog parts left out | `TestStockSpecs`, `TestStockSpecsLimit` |
+
+## Stock parts
+
+| Behaviour | Tests (file) |
+| --- | --- |
+| A chosen part gives `stockSpec` its name and keeps it when partbook changes; text replaces it; the current part is not read again; each part of a submission is read once; a repeated intake reads none | `TestChooseStockPart` (`internal/api/stock_test.go`) |
+| Unknown is 400 `not_found`, inactive 409 `stock_unavailable`, both id and text 400, and nothing is written | `TestStockPartRefused` |
+| While partbook fails or is slow, searching and choosing are 503 or 504 and other work goes on; no secret or upstream text is passed on or logged | `TestStockPartsWhilePartbookFails` |
+| Search, paging, cursors, query limits and the category setting | `TestListStockParts`, `TestStockCategory`, `TestSearch` (`internal/partbook/client_test.go`) |
+| Without `PARTBOOK_BASE_URL` the service starts, `stockPartsEnabled` is false and choosing is 503 | `TestStockPartsSwitch`, `TestPartbookSettings` (`internal/config/config_test.go`) |
+| One time limit for a whole call, one token for concurrent calls, a 401 drops it, lookups stop at the first failure, no redirects | `TestTimeoutIsForTheWholeCall`, `TestSilentTokenEndpointIsATimeout`, `TestConcurrentCallsShareOneToken`, `TestToken`, `TestFailureCancelsTheOtherLookups`, `TestRedirectsAreNotFollowed`, `TestErrors` (`client_test.go`) |
 
 ## Service
 

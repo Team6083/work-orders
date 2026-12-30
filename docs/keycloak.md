@@ -90,6 +90,22 @@ with a token from the client credentials grant:
 The sending system is trusted to name the requester and to have checked that
 person's permissions.
 
+## Reading partbook
+
+Only when `PARTBOOK_BASE_URL` is set. The service calls partbook as itself, with a
+token from the client credentials grant:
+
+1. Create the confidential client `work-orders-svc` with only **Service accounts**
+   enabled: standard flow, direct access grants and implicit flow off.
+2. Add an audience mapper for `partbook-api` to its dedicated scope.
+3. Set Full scope allowed **off**.
+4. When partbook has `ALLOWED_ROLES` set, assign the service account one of those
+   roles and add it to the client's scope. It only reads, so choose a role that
+   grants no more.
+5. Set `OIDC_SERVICE_CLIENT_ID=work-orders-svc` and `OIDC_SERVICE_CLIENT_SECRET`.
+
+Everyone who may view work orders can search partbook's parts through this account.
+
 ## Token lifetimes and sessions
 
 * Access token lifespan: 5 minutes.

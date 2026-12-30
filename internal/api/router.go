@@ -17,6 +17,7 @@ import (
 	"github.com/team6083/work-orders/internal/config"
 	"github.com/team6083/work-orders/internal/httpx"
 	"github.com/team6083/work-orders/internal/metrics"
+	"github.com/team6083/work-orders/internal/partbook"
 	"github.com/team6083/work-orders/internal/store"
 )
 
@@ -38,8 +39,11 @@ type Deps struct {
 	Metrics       *metrics.Metrics
 	Authenticator Authenticator
 	Authorizer    authz.Authorizer
-	Version       string
-	Commit        string
+	// Partbook reads the parts catalog; nil, like an unconfigured one, means
+	// there is none.
+	Partbook *partbook.Client
+	Version  string
+	Commit   string
 	// Clock tells the time that decides what is overdue; nil means time.Now.
 	Clock func() time.Time
 }

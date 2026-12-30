@@ -97,9 +97,11 @@ func (a *App) findProcess(ctx context.Context, workshopID, id string) (*store.Pr
 }
 
 // checkReferences looks up what the items refer to: unknown processes are 400,
-// then retired ones 409, then stock parts 503. itemIDs, when not nil, name the
-// items in the details.
-func (a *App) checkReferences(ctx context.Context, workshopID string, items []itemInput, itemIDs []string) error {
+// then retired ones 409; then, asking the parts catalog, the same for stock
+// parts. itemIDs, when not nil, name the items in the details. It returns the
+// stock parts the items name, by the id they name them with.
+func (a *App) checkReferences(ctx context.Context, workshopID string, items []itemInput, itemIDs []string,
+) (map[string]stockPart, error) {
 	ids := map[string]bool{}
 	for _, in := range items {
 		if in.ProcessID != nil {
@@ -108,13 +110,20 @@ func (a *App) checkReferences(ctx context.Context, workshopID string, items []it
 	}
 	ps, err := findByIDs[store.Process](ctx, a.Store.Processes(), ids)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	status := map[string]string{}
 	for _, p := range ps {
 		if p.WorkshopID == workshopID {
 			status[p.ID] = p.Status
 		}
+	}
+	detail := func(i int) map[string]any {
+		d := map[string]any{"index": i}
+		if itemIDs != nil {
+			d["itemId"] = itemIDs[i]
+		}
+		return d
 	}
 	var fe httpx.FieldErrors
 	var retired []map[string]any
@@ -126,23 +135,46 @@ func (a *App) checkReferences(ctx context.Context, workshopID string, items []it
 		case "":
 			fe.Add(notFoundError(fmt.Sprintf("items[%d].processId", i), "No such process."))
 		case store.ProcessRetired:
-			d := map[string]any{"index": i}
-			if itemIDs != nil {
-				d["itemId"] = itemIDs[i]
-			}
-			retired = append(retired, d)
+			retired = append(retired, detail(i))
 		}
 	}
 	if aerr := fe.Err(); aerr != nil {
-		return aerr
+		return nil, aerr
 	}
 	if len(retired) > 0 {
-		return errProcessUnavailable(retired)
+		return nil, errProcessUnavailable(retired)
 	}
-	if slices.ContainsFunc(items, func(in itemInput) bool { return in.StockPartID != nil }) {
-		return errStockCatalog()
+
+	stockIDs := map[string]bool{}
+	for _, in := range items {
+		if in.StockPartID != nil {
+			stockIDs[*in.StockPartID] = true
+		}
 	}
-	return nil
+	parts, err := a.stockParts(ctx, stockIDs)
+	if err != nil {
+		return nil, err
+	}
+	var inactive []map[string]any
+	for i, in := range items {
+		if in.StockPartID == nil {
+			continue
+		}
+		part, ok := parts[*in.StockPartID]
+		switch {
+		case !ok:
+			fe.Add(notFoundError(fmt.Sprintf("items[%d].stockPartId", i), "No such stock part."))
+		case !part.Active:
+			inactive = append(inactive, detail(i))
+		}
+	}
+	if aerr := fe.Err(); aerr != nil {
+		return nil, aerr
+	}
+	if len(inactive) > 0 {
+		return nil, errStockUnavailable(inactive)
+	}
+	return parts, nil
 }
 
 // submission is a new order with its work orders, not yet numbered.
@@ -163,16 +195,23 @@ func newOrder(workshopID, title, requesterID string, source store.OrderSource, t
 	}
 }
 
-// add appends the work order for one item; in has passed its checks and names
-// no stock part.
-func (s *submission) add(itemID *string, part store.Part, in itemInput) {
+// add appends the work order for one item; in has passed its checks, and parts
+// has the stock part it names.
+func (s *submission) add(itemID *string, part store.Part, in itemInput, parts map[string]stockPart) {
 	o := &s.order
+	var stockID *string
+	spec := in.StockSpec
+	if in.StockPartID != nil {
+		chosen := parts[*in.StockPartID]
+		stockID, spec = &chosen.ID, chosen.Name
+	}
 	s.works = append(s.works, store.WorkOrder{
 		ID: store.NewID(), WorkshopID: o.WorkshopID, OrderID: o.ID, Status: store.StatusSubmitted,
 		Source: store.Source{System: o.Source.System, ProjectKey: o.Source.ProjectKey, ItemID: itemID, BomReleaseNo: o.Source.BomReleaseNo},
 		Part:   part, Quantity: *in.Quantity, DueDate: in.DueDate, DueSort: store.DueSort(in.DueDate), Note: in.Note,
 		RequesterID: o.RequesterID, Counts: store.ComputeCounts(*in.Quantity, 0, 0, 0, 0),
-		ProcessID: in.ProcessID, StockSpec: in.StockSpec, StockKey: store.StockKey(nil, in.StockSpec), StockSource: in.StockSource,
+		ProcessID: in.ProcessID, StockPartID: stockID, StockSpec: spec, StockKey: store.StockKey(stockID, spec),
+		StockSource: in.StockSource,
 		Fulfillment: store.FulfillmentInHouse, Priority: store.PriorityNormal,
 		Version: 1, EventSeq: 1, CreatedAt: o.CreatedAt, UpdatedAt: o.CreatedAt,
 	})

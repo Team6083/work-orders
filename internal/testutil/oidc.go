@@ -30,7 +30,21 @@ type Issuer struct {
 	nkeys  int
 	hits   atomic.Int64
 	jwkHit atomic.Int64
+
+	// The token endpoint of the client credentials grant.
+	tokenDelay time.Duration
+	tokenTTL   time.Duration
+	tokenFail  bool
+	tokens     map[string]bool // issued service tokens
+	tokenReqs  atomic.Int64
 }
+
+// ServiceClientID and ServiceClientSecret are the only client the token
+// endpoint accepts.
+const (
+	ServiceClientID     = "work-orders-svc"
+	ServiceClientSecret = "svc-s3cret"
+)
 
 type signingKey struct {
 	kid  string
@@ -40,7 +54,7 @@ type signingKey struct {
 // NewIssuer starts the issuer and stops it when the test ends.
 func NewIssuer(tb testing.TB) *Issuer {
 	tb.Helper()
-	i := &Issuer{}
+	i := &Issuer{tokenTTL: 5 * time.Minute, tokens: map[string]bool{}}
 	i.addKey(tb)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +66,7 @@ func NewIssuer(tb testing.TB) *Issuer {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                                i.URL,
+			"token_endpoint":                        i.URL + "/protocol/openid-connect/token",
 			"jwks_uri":                              i.URL + "/protocol/openid-connect/certs",
 			"id_token_signing_alg_values_supported": []string{"RS256"},
 		})
@@ -65,10 +80,70 @@ func NewIssuer(tb testing.TB) *Issuer {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(i.jwks())
 	})
+	mux.HandleFunc("POST /protocol/openid-connect/token", i.serveToken)
 	i.srv = httptest.NewServer(mux)
 	i.URL = i.srv.URL
 	tb.Cleanup(i.srv.Close)
 	return i
+}
+
+// serveToken issues an opaque service token. The client must authenticate with
+// client_secret_basic.
+func (i *Issuer) serveToken(w http.ResponseWriter, r *http.Request) {
+	n := i.tokenReqs.Add(1)
+	i.mu.Lock()
+	delay, ttl, fail := i.tokenDelay, i.tokenTTL, i.down || i.tokenFail
+	i.mu.Unlock()
+	select {
+	case <-time.After(delay):
+	case <-r.Context().Done():
+		return
+	}
+	if fail {
+		http.Error(w, "down", http.StatusInternalServerError)
+		return
+	}
+	id, secret, ok := r.BasicAuth()
+	if !ok || id != ServiceClientID || secret != ServiceClientSecret || r.PostFormValue("grant_type") != "client_credentials" {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	token := fmt.Sprintf("service-token-%d", n)
+	i.mu.Lock()
+	i.tokens[token] = true
+	i.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"access_token": token, "expires_in": int(ttl.Seconds())})
+}
+
+// SetTokenDelay makes the token endpoint answer late.
+func (i *Issuer) SetTokenDelay(d time.Duration) {
+	i.mu.Lock()
+	i.tokenDelay = d
+	i.mu.Unlock()
+}
+
+// SetTokenTTL sets the lifetime of the service tokens, 5 minutes by default.
+func (i *Issuer) SetTokenTTL(d time.Duration) {
+	i.mu.Lock()
+	i.tokenTTL = d
+	i.mu.Unlock()
+}
+
+// SetTokenFail makes the token endpoint answer 500.
+func (i *Issuer) SetTokenFail(fail bool) {
+	i.mu.Lock()
+	i.tokenFail = fail
+	i.mu.Unlock()
+}
+
+// TokenRequests counts requests to the token endpoint.
+func (i *Issuer) TokenRequests() int64 { return i.tokenReqs.Load() }
+
+func (i *Issuer) issued(token string) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.tokens[token]
 }
 
 func (i *Issuer) addKey(tb testing.TB) {

@@ -22,8 +22,7 @@ type workshopView struct {
 	Key       string `json:"key"`
 	Name      string `json:"name"`
 	IsDefault bool   `json:"isDefault"`
-	// StockPartsEnabled tells a client whether stock parts can be searched;
-	// there is no parts catalog to search yet.
+	// StockPartsEnabled tells a client whether stock parts can be searched.
 	StockPartsEnabled bool          `json:"stockPartsEnabled"`
 	MyRoles           []string      `json:"myRoles"`
 	MyScopes          []authz.Scope `json:"myScopes"`
@@ -55,7 +54,8 @@ func (a *App) listWorkshops(w http.ResponseWriter, r *http.Request) error {
 	out := make([]workshopView, len(ws))
 	for i, x := range ws {
 		g := grants[x.ID]
-		out[i] = workshopView{Key: x.Key, Name: x.Name, IsDefault: x.IsDefault, MyRoles: g.Roles, MyScopes: g.Scopes}
+		out[i] = workshopView{Key: x.Key, Name: x.Name, IsDefault: x.IsDefault,
+			StockPartsEnabled: a.Partbook.Configured(), MyRoles: g.Roles, MyScopes: g.Scopes}
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": out})
 	return nil

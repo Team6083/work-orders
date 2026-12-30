@@ -47,6 +47,7 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 			{Keys: bson.D{{Key: "assigneeId", Value: 1}}, Options: options.Index().SetName("assigneeId")},
 			{Keys: bson.D{{Key: "dueSort", Value: 1}, {Key: "no", Value: 1}}, Options: options.Index().SetName("dueSort_no")},
 			{Keys: bson.D{{Key: "outsourceJobId", Value: 1}}, Options: options.Index().SetName("outsourceJobId")},
+			{Keys: bson.D{{Key: "stockKey", Value: 1}}, Options: options.Index().SetName("stockKey")},
 		}},
 		{s.OutsourceJobs(), []mongo.IndexModel{
 			{Keys: bson.D{{Key: "no", Value: 1}}, Options: options.Index().SetUnique(true).SetName("no_unique")},

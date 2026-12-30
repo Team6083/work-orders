@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/team6083/work-orders/internal/auth"
@@ -84,6 +85,7 @@ func (a *App) getWorkOrder(w http.ResponseWriter, r *http.Request) error {
 const (
 	sortNewest = "newest"
 	sortDue    = "due"
+	sortUrgent = "urgent"
 )
 
 // workOrderCursor continues a work order list; it belongs to one sort order.
@@ -91,10 +93,38 @@ type workOrderCursor struct {
 	Sort string `json:"sort"`
 	Due  string `json:"due,omitempty"`
 	No   int64  `json:"no"`
+	// Set by sortUrgent only. Today is the date of the first page, so that
+	// work does not turn overdue, and move, while the pages are read.
+	Today string `json:"today,omitempty"`
+	Late  int    `json:"late,omitempty"`
+	Rank  int    `json:"rank,omitempty"`
+}
+
+// validUrgent reports whether the values of an urgent cursor can be continued.
+func (c workOrderCursor) validUrgent() bool {
+	return isDate(c.Today) && (c.Due == store.NoDueDate || isDate(c.Due)) &&
+		c.Late >= 0 && c.Late <= 1 && c.Rank >= 0 && c.Rank <= 2 && c.No > 0
+}
+
+// urgentKeys are computed per work order for sortUrgent, smaller first: whether
+// it is overdue and its priority.
+type urgentKeys struct {
+	Late int `bson:"urgentLate"`
+	Rank int `bson:"urgentRank"`
+}
+
+// overdueExpr is the aggregation test for unfinished work that was due before
+// today. dueSort is used because a null dueDate would compare as earlier.
+func overdueExpr(today string) bson.M {
+	return bson.M{"$and": bson.A{
+		bson.M{"$in": bson.A{"$status", store.UnfinishedStatuses()}},
+		bson.M{"$lt": bson.A{"$dueSort", today}},
+	}}
 }
 
 // workOrderFilter turns the query into the clauses the work orders must match.
-func (a *App) workOrderFilter(ctx context.Context, q url.Values, p *auth.Principal) (bson.A, error) {
+// today decides what is overdue.
+func (a *App) workOrderFilter(ctx context.Context, q url.Values, p *auth.Principal, today string) (bson.A, error) {
 	and := bson.A{}
 	var fe httpx.FieldErrors
 	eq := func(field string, v any) { and = append(and, bson.M{field: v}) }
@@ -171,7 +201,7 @@ func (a *App) workOrderFilter(ctx context.Context, q url.Values, p *auth.Princip
 		}
 		eq("status", bson.M{"$in": store.UnfinishedStatuses()})
 		// A comparison with a string never matches a null due date.
-		eq("dueDate", bson.M{"$lt": a.today()})
+		eq("dueDate", bson.M{"$lt": today})
 	}
 	if q.Has("dueBefore") {
 		v := q.Get("dueBefore")
@@ -227,12 +257,8 @@ func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
 	if q.Has("sort") {
 		order = q.Get("sort")
 	}
-	if e := enumError("sort", order, sortNewest, sortDue); e != nil {
+	if e := enumError("sort", order, sortNewest, sortDue, sortUrgent); e != nil {
 		return httpx.InvalidRequest("Invalid request.", *e)
-	}
-	and, err := a.workOrderFilter(ctx, q, p)
-	if err != nil {
-		return err
 	}
 	var c workOrderCursor
 	ok, aerr := httpx.DecodeCursor(page.Cursor, &c)
@@ -241,6 +267,17 @@ func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
 	}
 	if ok && c.Sort != order {
 		return httpx.InvalidField("cursor", httpx.FieldInvalid, "cursor belongs to another sort order.")
+	}
+	today := a.today()
+	if ok && order == sortUrgent {
+		if !c.validUrgent() {
+			return httpx.InvalidField("cursor", httpx.FieldInvalid, "cursor is not valid.")
+		}
+		today = c.Today
+	}
+	and, err := a.workOrderFilter(ctx, q, p, today)
+	if err != nil {
+		return err
 	}
 	var by bson.D
 	switch order {
@@ -257,17 +294,31 @@ func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
 				bson.M{"dueSort": c.Due, "no": bson.M{"$gt": c.No}},
 			}})
 		}
+	case sortUrgent:
+		if !q.Has("status") {
+			and = append(and, bson.M{"status": bson.M{"$in": store.UnfinishedStatuses()}})
+		}
 	}
 	filter := bson.M{}
 	if len(and) > 0 {
 		filter["$and"] = and
 	}
-	cur, err := a.Store.WorkOrders().Find(ctx, filter, options.Find().SetSort(by).SetLimit(int64(page.Limit+1)))
-	if err != nil {
-		return err
-	}
 	var wos []store.WorkOrder
-	if err := cur.All(ctx, &wos); err != nil {
+	var keys []urgentKeys
+	if order == sortUrgent {
+		var after *workOrderCursor
+		if ok {
+			after = &c
+		}
+		wos, keys, err = a.urgentWorkOrders(ctx, filter, today, after, page.Limit+1)
+	} else {
+		var cur *mongo.Cursor
+		cur, err = a.Store.WorkOrders().Find(ctx, filter, options.Find().SetSort(by).SetLimit(int64(page.Limit+1)))
+		if err == nil {
+			err = cur.All(ctx, &wos)
+		}
+	}
+	if err != nil {
 		return err
 	}
 	next := ""
@@ -275,8 +326,12 @@ func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
 		wos = wos[:page.Limit]
 		last := wos[len(wos)-1]
 		c = workOrderCursor{Sort: order, No: last.No}
-		if order == sortDue {
+		switch order {
+		case sortDue:
 			c.Due = last.DueSort
+		case sortUrgent:
+			k := keys[len(wos)-1]
+			c.Due, c.Today, c.Late, c.Rank = last.DueSort, today, k.Late, k.Rank
 		}
 		next = httpx.EncodeCursor(c)
 	}
@@ -286,6 +341,56 @@ func (a *App) listWorkOrders(w http.ResponseWriter, r *http.Request) error {
 	}
 	httpx.WriteJSON(w, http.StatusOK, httpx.NewPaged(views, next))
 	return nil
+}
+
+// urgentWorkOrders reads up to limit work orders matching filter, the most
+// urgent first, starting after the cursor if there is one. The keys of each are
+// returned beside it, for the next cursor.
+func (a *App) urgentWorkOrders(ctx context.Context, filter bson.M, today string, after *workOrderCursor, limit int) ([]store.WorkOrder, []urgentKeys, error) {
+	pipeline := bson.A{
+		bson.M{"$match": filter},
+		bson.M{"$set": bson.M{
+			"urgentLate": bson.M{"$cond": bson.A{overdueExpr(today), 0, 1}},
+			"urgentRank": bson.M{"$switch": bson.M{
+				"branches": bson.A{
+					bson.M{"case": bson.M{"$eq": bson.A{"$priority", store.PriorityHigh}}, "then": 0},
+					bson.M{"case": bson.M{"$eq": bson.A{"$priority", store.PriorityLow}}, "then": 2},
+				},
+				"default": 1,
+			}},
+		}},
+	}
+	sort := bson.D{{Key: "urgentLate", Value: 1}, {Key: "urgentRank", Value: 1}, {Key: "dueSort", Value: 1}, {Key: "no", Value: 1}}
+	if after != nil {
+		// Later in that order: equal in the first keys and greater in the next.
+		values := []any{after.Late, after.Rank, after.Due, after.No}
+		later := bson.A{}
+		for i, key := range sort {
+			clause := bson.M{key.Key: bson.M{"$gt": values[i]}}
+			for j := range i {
+				clause[sort[j].Key] = values[j]
+			}
+			later = append(later, clause)
+		}
+		pipeline = append(pipeline, bson.M{"$match": bson.M{"$or": later}})
+	}
+	pipeline = append(pipeline, bson.M{"$sort": sort}, bson.M{"$limit": limit})
+	cur, err := a.Store.WorkOrders().Aggregate(ctx, pipeline)
+	if err != nil {
+		return nil, nil, err
+	}
+	var rows []struct {
+		WorkOrder store.WorkOrder `bson:",inline"`
+		Keys      urgentKeys      `bson:",inline"`
+	}
+	if err := cur.All(ctx, &rows); err != nil {
+		return nil, nil, err
+	}
+	wos, keys := make([]store.WorkOrder, len(rows)), make([]urgentKeys, len(rows))
+	for i, r := range rows {
+		wos[i], keys[i] = r.WorkOrder, r.Keys
+	}
+	return wos, keys, nil
 }
 
 type eventView struct {

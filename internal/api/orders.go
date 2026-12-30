@@ -110,12 +110,13 @@ func (a *App) createOrder(w http.ResponseWriter, r *http.Request) error {
 	for i, item := range in.Items {
 		items[i] = item.itemInput
 	}
-	if err := a.checkReferences(ctx, ws.ID, items, nil); err != nil {
+	parts, err := a.checkReferences(ctx, ws.ID, items, nil)
+	if err != nil {
 		return err
 	}
 	s := submission{order: newOrder(ws.ID, in.Title, p.Sub, store.OrderSource{System: store.SystemManual}, now())}
 	for _, item := range in.Items {
-		s.add(nil, store.Part(item.Part), item.itemInput)
+		s.add(nil, store.Part(item.Part), item.itemInput, parts)
 	}
 	order, err := a.insert(ctx, s)
 	if err != nil {

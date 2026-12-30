@@ -169,3 +169,43 @@ func TestParseRoleList(t *testing.T) {
 		t.Error(":x accepted")
 	}
 }
+
+func TestPartbookSettings(t *testing.T) {
+	c, err := Load(env(valid()))
+	if err != nil || c.PartbookBaseURL != "" || c.PartbookTimeout != 5*time.Second {
+		t.Fatalf("%v %+v", err, c)
+	}
+	m := valid()
+	m["PARTBOOK_BASE_URL"] = "https://parts.example.com"
+	m["PARTBOOK_TIMEOUT"] = "2s"
+	m["PARTBOOK_STOCK_CATEGORY_ID"] = "cat"
+	m["OIDC_SERVICE_CLIENT_ID"] = "svc"
+	m["OIDC_SERVICE_CLIENT_SECRET"] = "hush-hush"
+	if c, err = Load(env(m)); err != nil || c.PartbookTimeout != 2*time.Second || c.PartbookStockCategoryID != "cat" ||
+		c.ServiceClientID != "svc" || c.ServiceClientSecret != "hush-hush" {
+		t.Fatalf("%v %+v", err, c)
+	}
+	var attrs strings.Builder
+	for _, a := range c.Attrs() {
+		attrs.WriteString(a.String() + "\n")
+	}
+	if s := attrs.String(); strings.Contains(s, "hush-hush") || !strings.Contains(s, "OIDC_SERVICE_CLIENT_SECRET=set") {
+		t.Fatal(s)
+	}
+
+	for _, u := range []string{"parts.example.com", "ftp://x", "https://u:p@x", "https://x?a=1", "https://x#f", "https://x/api/v1/"} {
+		m["PARTBOOK_BASE_URL"] = u
+		if _, err := Load(env(m)); err == nil || !strings.Contains(err.Error(), "PARTBOOK_BASE_URL") {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	m = valid()
+	m["PARTBOOK_BASE_URL"] = "https://parts.example.com"
+	m["PARTBOOK_TIMEOUT"] = "0s"
+	_, err = Load(env(m))
+	for _, name := range []string{"OIDC_SERVICE_CLIENT_ID", "OIDC_SERVICE_CLIENT_SECRET", "PARTBOOK_TIMEOUT"} {
+		if err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s not reported: %v", name, err)
+		}
+	}
+}

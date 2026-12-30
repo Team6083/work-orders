@@ -228,7 +228,8 @@ func (a *App) intake(w http.ResponseWriter, r *http.Request) error {
 	for i, item := range in.Items {
 		items[i], itemIDs[i] = item.itemInput, item.ItemID
 	}
-	if err := a.checkReferences(ctx, ws.ID, items, itemIDs); err != nil {
+	parts, err := a.checkReferences(ctx, ws.ID, items, itemIDs)
+	if err != nil {
 		return err
 	}
 
@@ -239,7 +240,7 @@ func (a *App) intake(w http.ResponseWriter, r *http.Request) error {
 		s.add(&item.ItemID, store.Part{
 			PartNumber: item.PartNumber, Name: item.Name, Revision: item.Revision, Material: item.Material,
 			FileLocation: *item.FileLocation,
-		}, item.itemInput)
+		}, item.itemInput, parts)
 	}
 	s.intake = &store.IntakeRequest{
 		ID: store.NewID(), System: in.System, RequestID: in.RequestID, ContentHash: hash, OrderID: s.order.ID, CreatedAt: t,

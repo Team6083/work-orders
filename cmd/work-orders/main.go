@@ -17,6 +17,7 @@ import (
 	"github.com/team6083/work-orders/internal/config"
 	"github.com/team6083/work-orders/internal/metrics"
 	"github.com/team6083/work-orders/internal/ops"
+	"github.com/team6083/work-orders/internal/partbook"
 	"github.com/team6083/work-orders/internal/store"
 )
 
@@ -46,6 +47,10 @@ func run() error {
 
 	if cfg.IntakeRoles.Empty() {
 		logger.Warn("INTAKE_ROLES is not set: no system may submit orders")
+	}
+
+	if cfg.PartbookBaseURL == "" {
+		logger.Info("PARTBOOK_BASE_URL is not set: choosing stock parts is off")
 	}
 
 	startCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -79,7 +84,11 @@ func run() error {
 			Logger:   logger,
 		},
 		Authorizer: authz.NewLocal(st),
-		Version:    version, Commit: commit,
+		Partbook: partbook.New(partbook.Options{
+			BaseURL: cfg.PartbookBaseURL, Issuer: cfg.OIDCIssuer, Timeout: cfg.PartbookTimeout,
+			ClientID: cfg.ServiceClientID, ClientSecret: cfg.ServiceClientSecret,
+		}),
+		Version: version, Commit: commit,
 	})
 
 	rc := ops.RunConfig{

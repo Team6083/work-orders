@@ -15,6 +15,7 @@ import (
 	"github.com/team6083/work-orders/internal/authz"
 	"github.com/team6083/work-orders/internal/config"
 	"github.com/team6083/work-orders/internal/metrics"
+	"github.com/team6083/work-orders/internal/partbook"
 	"github.com/team6083/work-orders/internal/store"
 	"github.com/team6083/work-orders/internal/testutil"
 )
@@ -76,7 +77,11 @@ func New(t *testing.T, opts ...Option) *Env {
 	deps := api.Deps{
 		Store: st, Logger: logger, Audit: audit.New(logger), Config: cfg, Metrics: m,
 		Authorizer: authz.NewLocal(st),
-		Version:    "test", Commit: "test",
+		Partbook: partbook.New(partbook.Options{
+			BaseURL: cfg.PartbookBaseURL, Issuer: cfg.OIDCIssuer, Timeout: cfg.PartbookTimeout,
+			ClientID: cfg.ServiceClientID, ClientSecret: cfg.ServiceClientSecret,
+		}),
+		Version: "test", Commit: "test",
 	}
 	deps.Authenticator = &auth.Authenticator{
 		Verifier: auth.NewVerifier(cfg, auth.VerifierOptions{Logger: logger}),

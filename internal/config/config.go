@@ -29,6 +29,15 @@ type Config struct {
 	OIDCClockSkew   time.Duration
 	OIDCGroupsClaim string
 
+	// PartbookBaseURL is empty when partbook is not configured.
+	PartbookBaseURL string
+	// PartbookTimeout limits everything one request needs from partbook.
+	PartbookTimeout time.Duration
+	// PartbookStockCategoryID narrows the search of stock parts.
+	PartbookStockCategoryID string
+	ServiceClientID         string
+	ServiceClientSecret     string // secret: never log it
+
 	// AllowedRoles is nil when ALLOWED_ROLES is unset (no restriction).
 	AllowedRoles *RoleList
 	AdminRoles   RoleList
@@ -101,6 +110,27 @@ func Load(getenv func(string) string) (*Config, error) {
 	c.OIDCClockSkew = l.duration("OIDC_CLOCK_SKEW", 60*time.Second, false)
 	c.OIDCGroupsClaim = l.str("OIDC_GROUPS_CLAIM", "groups")
 
+	c.PartbookBaseURL = l.str("PARTBOOK_BASE_URL", "")
+	c.PartbookStockCategoryID = l.str("PARTBOOK_STOCK_CATEGORY_ID", "")
+	c.ServiceClientID = l.str("OIDC_SERVICE_CLIENT_ID", "")
+	c.ServiceClientSecret = l.str("OIDC_SERVICE_CLIENT_SECRET", "")
+	if c.PartbookBaseURL != "" {
+		u, err := url.Parse(c.PartbookBaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			l.fail("PARTBOOK_BASE_URL must be an http(s) URL without credentials, query or fragment")
+		} else if strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/api/v1") {
+			l.fail("PARTBOOK_BASE_URL must be the root URL of partbook, without /api/v1")
+		}
+		if c.ServiceClientID == "" {
+			l.fail("OIDC_SERVICE_CLIENT_ID is required when PARTBOOK_BASE_URL is set")
+		}
+		if c.ServiceClientSecret == "" {
+			l.fail("OIDC_SERVICE_CLIENT_SECRET is required when PARTBOOK_BASE_URL is set")
+		}
+	}
+	c.PartbookTimeout = l.duration("PARTBOOK_TIMEOUT", 5*time.Second, true)
+
 	if v := l.str("ALLOWED_ROLES", ""); v != "" {
 		rl, err := ParseRoleList(v)
 		if err != nil {
@@ -159,6 +189,12 @@ func (c *Config) Attrs() []slog.Attr {
 		}
 		return r.String()
 	}
+	secret := func(v string) string {
+		if v == "" {
+			return "unset"
+		}
+		return "set"
+	}
 	return []slog.Attr{
 		slog.String("LISTEN_ADDR", c.ListenAddr),
 		slog.String("METRICS_LISTEN_ADDR", c.MetricsListenAddr),
@@ -169,6 +205,11 @@ func (c *Config) Attrs() []slog.Attr {
 		slog.String("OIDC_AUDIENCE", c.OIDCAudience),
 		slog.String("OIDC_CLOCK_SKEW", c.OIDCClockSkew.String()),
 		slog.String("OIDC_GROUPS_CLAIM", c.OIDCGroupsClaim),
+		slog.String("PARTBOOK_BASE_URL", MaskURI(c.PartbookBaseURL)),
+		slog.String("PARTBOOK_TIMEOUT", c.PartbookTimeout.String()),
+		slog.String("PARTBOOK_STOCK_CATEGORY_ID", c.PartbookStockCategoryID),
+		slog.String("OIDC_SERVICE_CLIENT_ID", c.ServiceClientID),
+		slog.String("OIDC_SERVICE_CLIENT_SECRET", secret(c.ServiceClientSecret)),
 		slog.String("ALLOWED_ROLES", roles(c.AllowedRoles)),
 		slog.String("ADMIN_ROLES", c.AdminRoles.String()),
 		slog.String("INTAKE_ROLES", c.IntakeRoles.String()),

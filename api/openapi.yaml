@@ -402,9 +402,14 @@ paths:
 
         Checks: permission and format, then `requestId`, then the workshop (400), the
         processes (400 `not_found`, then 409 `process_unavailable` with
-        `details.items` of `{index, itemId}`) and stock parts (503, as no parts catalog
-        is connected). 503 is also the answer when concurrent writes kept the order
-        from being stored; retry with the same `requestId`.
+        `details.items` of `{index, itemId}`) and the stock parts (400 `not_found`,
+        then 409 `stock_unavailable` with the same details). The name of a chosen
+        part becomes `stockSpec`. All parts are read before anything is written, and a
+        repeat does not read them. A `stockPartId` is 503 `upstream_unavailable` when
+        no parts catalog is configured or it cannot be read, and 504
+        `upstream_timeout` when it does not answer in time. 503 is also the answer
+        when concurrent writes kept the order from being stored; retry with the same
+        `requestId`.
       requestBody:
         required: true
         content:
@@ -437,13 +442,14 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "409":
-          description: "`request_conflict` or `process_unavailable`."
+          description: "`request_conflict`, `process_unavailable` or `stock_unavailable`."
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ErrorResponse"}
         "413": {$ref: "#/components/responses/PayloadTooLarge"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
   /orders:
     get:
       tags: [Orders]
@@ -485,9 +491,13 @@ paths:
 
         A `processId` must name a process of the workshop (400 `not_found`); a retired
         one is 409 `process_unavailable`, with `details.items` of `{index}`. A
-        `stockPartId` is 503 `upstream_unavailable`, as no parts catalog is connected;
-        describe the stock in `stockSpec`. 503 is also the answer when concurrent
-        writes kept the order from being stored.
+        `stockPartId` must name a part of the catalog (400 `not_found`); an inactive
+        one is 409 `stock_unavailable`, with `details.items` of `{index}`. The name of
+        the part becomes `stockSpec`. A `stockPartId` is 503 `upstream_unavailable`
+        when no parts catalog is configured or it cannot be read, and 504
+        `upstream_timeout` when it does not answer in time; describe the stock in
+        `stockSpec` instead. 503 is also the answer when concurrent writes kept the
+        order from being stored.
       requestBody:
         required: true
         content:
@@ -510,13 +520,14 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "409":
-          description: "`process_unavailable`: an item chooses a retired process."
+          description: "`process_unavailable` or `stock_unavailable`: an item chooses a retired process or an inactive stock part."
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ErrorResponse"}
         "413": {$ref: "#/components/responses/PayloadTooLarge"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
   /orders/{id}:
     parameters:
       - {$ref: "#/components/parameters/Id"}
@@ -590,6 +601,12 @@ paths:
 
         * `newest` (default): by `no`, from high to low.
         * `due`: by `dueDate`, early first and without a date last, then by `no`.
+        * `urgent`: overdue work first, then by `priority` (`high`, `normal`, `low`),
+          then by `dueDate` as in `due`, then by `no`. Without `status` only
+          unfinished work (`submitted`, `returned`, `accepted`, `in_progress`) is
+          listed. The date of the first page decides what is overdue on every page of
+          the same list, also for the `overdue` filter; the `overdue` field of a work
+          order always uses the current date.
 
         A work order is overdue when it is not completed or cancelled and its
         `dueDate` is before today in the configured `TIMEZONE`.
@@ -610,7 +627,7 @@ paths:
         - {name: system, in: query, required: false, description: "Where the order came from.", schema: {$ref: "#/components/schemas/SourceSystem"}}
         - {name: projectKey, in: query, required: false, description: "Project of the sending system.", schema: {type: string}}
         - {name: itemId, in: query, required: false, description: "Item of the sending system.", schema: {type: string}}
-        - {name: sort, in: query, required: false, description: "Sort order.", schema: {type: string, enum: [newest, due], default: newest}}
+        - {name: sort, in: query, required: false, description: "Sort order.", schema: {type: string, enum: [newest, due, urgent], default: newest}}
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
       responses:
@@ -629,6 +646,230 @@ paths:
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-order-groups:
+    get:
+      tags: [Work orders]
+      operationId: listWorkOrderGroups
+      summary: Work orders by process and stock (`work_orders:view`)
+      description: |
+        Groups the work orders by `processId` and `stockKey`, to plan work that can be
+        done together. The filters are those of the work order list; without `status`
+        only `submitted`, `accepted` and `in_progress` work is counted. Groups with
+        overdue work come first, then by `earliestDueDate`, early first and without a
+        date last, then by process id and `stockKey`. Not paginated.
+
+        To list the work orders of a group, filter the work order list by its
+        `processId` and `stockKey` and by the same filters as here, including
+        `status`: send `status=submitted,accepted,in_progress` if none was sent here.
+        `processId=none` selects a group whose `process` is null, and `stockKey=none`
+        one whose `stockKey` is empty.
+      parameters:
+        - {name: status, in: query, required: false, description: "One or more statuses, comma separated.", style: form, explode: false, schema: {type: array, items: {$ref: "#/components/schemas/WorkOrderStatus"}}}
+        - {name: requester, in: query, required: false, description: "A user id, or `me`.", schema: {type: string}}
+        - {name: assignee, in: query, required: false, description: "A user id, `me`, or `none` for unassigned.", schema: {type: string}}
+        - {name: priority, in: query, required: false, description: "Priority.", schema: {$ref: "#/components/schemas/Priority"}}
+        - {name: overdue, in: query, required: false, description: "Only overdue work orders.", schema: {type: string, enum: ["true"]}}
+        - {name: dueBefore, in: query, required: false, description: "Due on this date or earlier.", schema: {type: string, format: date}}
+        - {name: orderId, in: query, required: false, description: "Work orders of this order.", schema: {type: string}}
+        - {name: processId, in: query, required: false, description: "A process id, or `none`.", schema: {type: string}}
+        - {name: stockKey, in: query, required: false, description: "A `stockKey`, or `none` for no stock.", schema: {type: string}}
+        - {name: machine, in: query, required: false, description: "Exact machine text.", schema: {type: string}}
+        - {name: fulfillment, in: query, required: false, description: "Made in house or outsourced.", schema: {$ref: "#/components/schemas/Fulfillment"}}
+        - {name: outsourceJobId, in: query, required: false, description: "Work orders of this outsource job, or `none` for those in no job.", schema: {type: string}}
+        - {name: outsourceStage, in: query, required: false, description: "Work orders of outsource jobs in this stage.", schema: {$ref: "#/components/schemas/OutsourceStage"}}
+        - {name: system, in: query, required: false, description: "Where the order came from.", schema: {$ref: "#/components/schemas/SourceSystem"}}
+        - {name: projectKey, in: query, required: false, description: "Project of the sending system.", schema: {type: string}}
+        - {name: itemId, in: query, required: false, description: "Item of the sending system.", schema: {type: string}}
+      responses:
+        "200":
+          description: The groups.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/WorkOrderGroupList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /assignee-workload:
+    get:
+      tags: [Work orders]
+      operationId: getAssigneeWorkload
+      summary: Work in hand per person (`work_orders:view`)
+      description: |
+        Counts the `accepted` and `in_progress` work orders. Only people who have such
+        work are listed, those with the most work orders first, then by id.
+        `unassigned` counts the work nobody is assigned to. Not paginated.
+      responses:
+        "200":
+          description: The workload.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AssigneeWorkload"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /stock-specs:
+    get:
+      tags: [Work orders]
+      operationId: listStockSpecs
+      summary: Stock texts used before (`work_orders:view`)
+      description: |
+        Suggestions for typing a `stockSpec`: the texts of work orders in any status,
+        without those of parts chosen from the parts catalog. `query` is normalised
+        like a `stockKey` and matches the start of it. There is one item per
+        `stockKey`, written as on its newest work order, the most recently used first.
+        Not paginated.
+      parameters:
+        - {name: query, in: query, required: false, description: "Start of the stock text.", schema: {type: string, maxLength: 200}}
+        - {name: limit, in: query, required: false, description: "Most items. Values above 20 are clamped; values below 1 or not numeric return 400.", schema: {type: integer, minimum: 1, maximum: 20, default: 20}}
+      responses:
+        "200":
+          description: The texts.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StockSpecList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /work-orders/batch-accept:
+    post:
+      tags: [Work orders]
+      operationId: batchAcceptWorkOrders
+      summary: Accept several submitted work orders (`work_orders:manage`)
+      description: |
+        Accepts up to 100 work orders, all or none, and applies `set` to each of them
+        with the rules of `PATCH`. No `If-Match`: every item carries the version of
+        the work order as read. Each accepted work order gets one history entry and
+        the audit record `work_order_accept`.
+
+        The checks run in this order. 403 without `work_orders:manage` anywhere. 400
+        for the body; a repeated id is `duplicate` and an unknown one `not_found`, on
+        `items[n].id`. 403 without the scope in the workshop of every work order. 400
+        for the values of `set`, on `set.<field>`. Then the work orders themselves:
+        `details.items` lists every one that cannot be accepted as `{id, code}`, in
+        the order of the request, with the first problem of each
+        (`if_match_required`, `version_conflict`, `invalid_transition` or a 409 code
+        of `set`). The answer is 412 if any has a stale version, else 428 if any has
+        no version, else 409 `invalid_transition` if any is not `submitted`, else the
+        first other 409 code. The stock part is looked up last.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BatchAccept"}
+      responses:
+        "200":
+          description: The accepted work orders in the order of the request. No `ETag`.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`, `process_unavailable` or `stock_unavailable`, with `details.items`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412":
+          description: "`version_conflict`, with `details.items`; also when a concurrent write got there first."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428":
+          description: "`if_match_required`: an item has no `version`; see `details.items`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
+  /work-orders/batch-update:
+    post:
+      tags: [Work orders]
+      operationId: batchUpdateWorkOrders
+      summary: Set the same values on several work orders (`work_orders:manage`)
+      description: |
+        Applies `set` to up to 100 work orders, all or none. Which field can change
+        in which state is as for `PATCH`, and a value a work order already has is
+        no change. A work order without changes is not written: it keeps its
+        version and gets no history entry. No `If-Match`: every item carries the
+        version of the work order as read.
+
+        The checks run in this order. 403 without `work_orders:manage` anywhere. 400
+        for the body; a repeated id is `duplicate` and an unknown one `not_found`, on
+        `items[n].id`. 403 without the scope in the workshop of every work order. 400
+        for the values of `set`, on `set.<field>`. Then the work orders themselves:
+        `details.items` lists every one that cannot be changed as `{id, code}`, in
+        the order of the request, with the first problem of each
+        (`if_match_required`, `version_conflict`, `invalid_transition`,
+        `process_required` or `process_unavailable`). The answer is 412 if any has a
+        stale version, else 428 if any has no version, else 409 `invalid_transition`
+        if any has that, else the first other 409 code. The stock part is looked up
+        last.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/BatchUpdate"}
+      responses:
+        "200":
+          description: The work orders in the order of the request, changed or not. No `ETag`.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/BatchResult"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "409":
+          description: "`invalid_transition`, `process_required`, `process_unavailable` or `stock_unavailable`, with `details.items`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "412":
+          description: "`version_conflict`, with `details.items`; also when a concurrent write got there first."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "428":
+          description: "`if_match_required`: an item has no `version`; see `details.items`."
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ErrorResponse"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
   /work-orders/{id}:
     parameters:
       - {$ref: "#/components/parameters/Id"}
@@ -685,17 +926,20 @@ paths:
         Sending the current retired process or current
         stock part again is no change. A new retired process is 409
         `process_unavailable` (`details.items` of `{id}`), removing the process of work
-        in progress is 409 `process_required`, and a new `stockPartId` is 503
-        `upstream_unavailable`, as no parts catalog is connected. Setting
-        `fulfillment` to `in_house` while the work order is in an outsource job is
+        in progress is 409 `process_required`. A new `stockPartId` is read from the
+        parts catalog, and the name of the part becomes `stockSpec`: an unknown one is
+        400 `not_found`, an inactive one 409 `stock_unavailable` (`details.items` of
+        `{id}`), and it is 503 `upstream_unavailable` when no catalog is configured or
+        it cannot be read, 504 `upstream_timeout` when it does not answer in time.
+        Setting `fulfillment` to `in_house` while the work order is in an outsource job is
         409 `invalid_transition`; take it out of the job first.
 
         A request that changes nothing is not written, adds no history and returns 200
         with the unchanged `ETag`. Checks run in this order: 401, 403, 404, 403,
         `If-Match`, field values (400), 409; malformed JSON and unknown fields are
         reported before `If-Match`, as permission depends on the fields sent. Of the
-        409 codes, `invalid_transition` is checked before the others and before the
-        503 for a new `stockPartId`.
+        409 codes, `invalid_transition` is checked before the others. The parts
+        catalog is asked last, after every other check.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -720,7 +964,7 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "409":
-          description: "`invalid_transition`, `process_required` or `process_unavailable`."
+          description: "`invalid_transition`, `process_required`, `process_unavailable` or `stock_unavailable`."
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ErrorResponse"}
@@ -729,6 +973,7 @@ paths:
         "428": {$ref: "#/components/responses/PreconditionRequired"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
   /work-orders/{id}/accept:
     parameters:
       - {$ref: "#/components/parameters/Id"}
@@ -738,8 +983,9 @@ paths:
       summary: Accept a submitted work order (`work_orders:manage`)
       description: |
         From `submitted` to `accepted`. The fields a manager may set can be set along
-        the way, with the same rules as `PATCH`; the body may be left out. Writes the
-        audit record `work_order_accept`.
+        the way, with the same rules as `PATCH`, those of `stockPartId` with its 503
+        and 504 included; the body may be left out. Writes the audit record
+        `work_order_accept`.
       parameters:
         - {$ref: "#/components/parameters/IfMatch"}
       requestBody:
@@ -764,7 +1010,7 @@ paths:
         "404": {$ref: "#/components/responses/NotFound"}
         "405": {$ref: "#/components/responses/MethodNotAllowed"}
         "409":
-          description: "`invalid_transition` or `process_unavailable`."
+          description: "`invalid_transition`, `process_unavailable` or `stock_unavailable`."
           content:
             application/json:
               schema: {$ref: "#/components/schemas/ErrorResponse"}
@@ -773,6 +1019,7 @@ paths:
         "428": {$ref: "#/components/responses/PreconditionRequired"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
   /work-orders/{id}/return:
     parameters:
       - {$ref: "#/components/parameters/Id"}
@@ -1230,6 +1477,36 @@ paths:
         "428": {$ref: "#/components/responses/PreconditionRequired"}
         "500": {$ref: "#/components/responses/InternalError"}
         "503": {$ref: "#/components/responses/ServiceUnavailable"}
+  /stock-parts:
+    get:
+      tags: [Work orders]
+      operationId: listStockParts
+      summary: Search the parts that can be chosen as stock (`work_orders:view`)
+      description: |
+        The active parts of the parts catalog, in its order, read with the account of
+        this service. With `PARTBOOK_STOCK_CATEGORY_ID` set, only those of that
+        category and its subcategories.
+      parameters:
+        - {name: query, in: query, required: false, description: "Only parts that match, as the catalog searches. Blank lists all. A NUL character or invalid UTF-8 is 400.", schema: {type: string, maxLength: 200}}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200":
+          description: A page of parts. `limit` is capped at 100.
+          headers:
+            X-Request-ID: {$ref: "#/components/headers/XRequestID"}
+            X-App-Version: {$ref: "#/components/headers/XAppVersion"}
+            X-App-Commit: {$ref: "#/components/headers/XAppCommit"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/StockPartPage"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/MissingRole"}
+        "405": {$ref: "#/components/responses/MethodNotAllowed"}
+        "500": {$ref: "#/components/responses/InternalError"}
+        "503": {$ref: "#/components/responses/ServiceUnavailable"}
+        "504": {$ref: "#/components/responses/GatewayTimeout"}
   /work-order-totals:
     get:
       tags: [Records]
@@ -1813,12 +2090,17 @@ components:
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
+    GatewayTimeout:
+      description: "`upstream_timeout`: the parts catalog, or the token to read it, did not answer in time."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/ErrorResponse"}
     ServiceUnavailable:
       description: |
         `upstream_unavailable`: the identity provider cannot be reached and no
         signing keys are cached. Where orders, work orders and outsource jobs are
-        written, also that concurrent writes kept the request from finishing, or that a stock
-        part was chosen while no parts catalog is connected.
+        written, also that concurrent writes kept the request from finishing. Where the
+        parts catalog is read, also that none is configured or it cannot be read.
       content:
         application/json:
           schema: {$ref: "#/components/schemas/ErrorResponse"}
@@ -1879,7 +2161,7 @@ components:
         key: {type: string}
         name: {type: string}
         isDefault: {type: boolean}
-        stockPartsEnabled: {type: boolean, description: Whether stock parts can be searched. Currently always false.}
+        stockPartsEnabled: {type: boolean, description: "Whether a parts catalog is configured, so that stock parts can be searched."}
         myRoles:
           type: array
           items: {$ref: "#/components/schemas/RoleKey"}
@@ -2043,11 +2325,12 @@ components:
             Machine-readable code in lower snake_case: `invalid_request`,
             `unauthenticated`, `forbidden`, `missing_role`, `not_found`,
             `method_not_allowed`, `version_conflict`, `payload_too_large`,
-            `if_match_required`, `internal_error`, `upstream_unavailable`.
+            `if_match_required`, `internal_error`, `upstream_unavailable`,
+            `upstream_timeout`.
             Business: `process_exists`, `binding_exists`, `invalid_transition`,
             `outsource_job_required`, `process_required`, `process_unavailable`,
             `request_conflict`, `exceeds_awaiting`, `inspection_pending`,
-            `job_empty`.
+            `job_empty`, `stock_unavailable`.
         message: {type: string, description: English fallback text; never contains internal details.}
         details:
           type: object
@@ -2056,6 +2339,23 @@ components:
             fields:
               type: array
               items: {$ref: "#/components/schemas/FieldError"}
+    StockPart:
+      type: object
+      additionalProperties: false
+      required: [id, name, description]
+      properties:
+        id: {type: string, description: Send as `stockPartId`.}
+        name: {type: string}
+        description: {type: string}
+    StockPartPage:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/StockPart"}
+        nextCursor: {type: string, description: Absent on the last page.}
     WorkOrderStatus:
       type: string
       enum: [submitted, returned, accepted, in_progress, completed, cancelled]
@@ -2132,7 +2432,7 @@ components:
         dueDate: {$ref: "#/components/schemas/NullableDate"}
         note: {type: string, maxLength: 2000}
         processId: {type: [string, "null"]}
-        stockPartId: {type: [string, "null"], description: Refused with 503 while no parts catalog is connected.}
+        stockPartId: {type: [string, "null"], description: "An active part of the parts catalog, whose name becomes `stockSpec`."}
         stockSpec: {type: string, maxLength: 200, description: No leading or trailing whitespace. Not together with `stockPartId`.}
         stockSource: {type: string, maxLength: 100, description: No leading or trailing whitespace.}
     ManualPart:
@@ -2167,7 +2467,7 @@ components:
         dueDate: {$ref: "#/components/schemas/NullableDate"}
         note: {type: string, maxLength: 2000}
         processId: {type: [string, "null"]}
-        stockPartId: {type: [string, "null"], description: Refused with 503 while no parts catalog is connected.}
+        stockPartId: {type: [string, "null"], description: "An active part of the parts catalog, whose name becomes `stockSpec`."}
         stockSpec: {type: string, maxLength: 200, description: No leading or trailing whitespace. Not together with `stockPartId`.}
         stockSource: {type: string, maxLength: 100, description: No leading or trailing whitespace.}
     OrderUpdate:
@@ -2203,6 +2503,60 @@ components:
         fulfillment: {$ref: "#/components/schemas/Fulfillment"}
         assigneeId: {type: [string, "null"]}
         priority: {$ref: "#/components/schemas/Priority"}
+    BatchItem:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id: {type: string}
+        version: {type: [integer, "null"], description: "The version of the work order as read; without it the answer is 428."}
+    BatchSet:
+      type: object
+      additionalProperties: false
+      properties:
+        assigneeId: {type: [string, "null"], description: "A known user, or null to unassign."}
+        priority: {$ref: "#/components/schemas/Priority"}
+        machine: {type: string, maxLength: 100}
+        processId: {type: [string, "null"]}
+        stockPartId: {type: [string, "null"]}
+        stockSpec: {type: string, maxLength: 200}
+        stockSource: {type: string, maxLength: 100}
+    BatchAccept:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/BatchItem"}
+        set:
+          anyOf:
+            - {$ref: "#/components/schemas/BatchSet"}
+            - {type: "null"}
+    BatchUpdate:
+      type: object
+      additionalProperties: false
+      required: [items, set]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/BatchItem"}
+        set:
+          allOf:
+            - {$ref: "#/components/schemas/BatchSet"}
+          minProperties: 1
+    BatchResult:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: "#/components/schemas/WorkOrder"}
     ReasonRequest:
       type: object
       additionalProperties: false
@@ -2469,6 +2823,64 @@ components:
         items:
           type: array
           items: {$ref: "#/components/schemas/WorkOrderTotal"}
+    WorkOrderGroup:
+      type: object
+      required: [process, stockKey, stockPartId, stockSpec, workOrderCount, remaining, unassignedCount, overdueCount, earliestDueDate]
+      properties:
+        process:
+          oneOf:
+            - {$ref: "#/components/schemas/ProcessRef"}
+            - {type: "null"}
+        stockKey: {type: string, description: Empty for work without stock.}
+        stockPartId: {type: [string, "null"]}
+        stockSpec: {type: string, description: As on the newest work order of the group.}
+        workOrderCount: {type: integer, minimum: 1}
+        remaining: {type: integer, minimum: 0, description: Parts still to make.}
+        unassignedCount: {type: integer, minimum: 0}
+        overdueCount: {type: integer, minimum: 0}
+        earliestDueDate: {$ref: "#/components/schemas/NullableDate"}
+    WorkOrderGroupList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: "#/components/schemas/WorkOrderGroup"}
+    WorkloadCounts:
+      type: object
+      required: [acceptedCount, inProgressCount, overdueCount, remaining]
+      properties:
+        acceptedCount: {type: integer, minimum: 0}
+        inProgressCount: {type: integer, minimum: 0}
+        overdueCount: {type: integer, minimum: 0}
+        remaining: {type: integer, minimum: 0, description: Parts still to make.}
+    AssigneeWorkload:
+      type: object
+      required: [items, unassigned]
+      properties:
+        items:
+          type: array
+          items:
+            allOf:
+              - {$ref: "#/components/schemas/WorkloadCounts"}
+              - type: object
+                required: [assignee]
+                properties:
+                  assignee: {$ref: "#/components/schemas/Actor"}
+        unassigned: {$ref: "#/components/schemas/WorkloadCounts"}
+    StockSpecList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required: [stockKey, stockSpec]
+            properties:
+              stockKey: {type: string}
+              stockSpec: {type: string}
     OutsourceStage:
       type: string
       description: In the order a job goes through them; `cancelled` is outside of that order.

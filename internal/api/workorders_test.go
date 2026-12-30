@@ -368,7 +368,7 @@ func TestListWorkOrders(t *testing.T) {
 	s.status(s.do("GET", "/work-orders?limit=2", s.alice, nil), 200).Decode(t, &first)
 	s.fieldError(s.do("GET", "/work-orders?sort=due&cursor="+first.NextCursor, s.alice, nil), "cursor", "invalid")
 	for query, field := range map[string]string{
-		"sort=urgent": "sort", "status=done": "status", "overdue=false": "overdue", "priority=x": "priority",
+		"sort=oldest": "sort", "status=done": "status", "overdue=false": "overdue", "priority=x": "priority",
 		"dueBefore=soon": "dueBefore", "limit=0": "limit",
 	} {
 		s.fieldError(s.do("GET", "/work-orders?"+query, s.alice, nil, apitest.InvalidRequest()), field, "invalid")

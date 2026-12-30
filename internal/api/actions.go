@@ -65,13 +65,18 @@ func (a *App) perform(ctx context.Context, w http.ResponseWriter, acc *workOrder
 		return err
 	}
 	if x.audit != "" {
-		entry := audit.Entry{Actor: acc.Principal.Sub, Action: x.audit, ObjectType: store.ObjectWorkOrder, ObjectID: saved.ID}
-		for _, c := range changes {
-			entry.Changes = append(entry.Changes, audit.Change(c))
-		}
-		a.Audit.Log(ctx, entry)
+		a.auditWorkOrder(ctx, acc.Principal.Sub, x.audit, saved.ID, changes)
 	}
 	return a.writeWorkOrder(ctx, w, saved)
+}
+
+// auditWorkOrder writes the audit record of a state change of a work order.
+func (a *App) auditWorkOrder(ctx context.Context, actor, action, id string, changes []store.Change) {
+	entry := audit.Entry{Actor: actor, Action: action, ObjectType: store.ObjectWorkOrder, ObjectID: id}
+	for _, c := range changes {
+		entry.Changes = append(entry.Changes, audit.Change(c))
+	}
+	a.Audit.Log(ctx, entry)
 }
 
 // beginAction authorizes a state change and checks If-Match; allowed decides
@@ -107,7 +112,7 @@ func (a *App) acceptWorkOrder(w http.ResponseWriter, r *http.Request) error {
 		return aerr
 	}
 	patch := workOrderPatch{managedFields: in}
-	process, err := a.checkPatch(ctx, wo, &patch)
+	process, err := a.checkPatch(ctx, "", []store.WorkOrder{*wo}, &patch)
 	if err != nil {
 		return err
 	}
@@ -116,6 +121,9 @@ func (a *App) acceptWorkOrder(w http.ResponseWriter, r *http.Request) error {
 	}
 	if aerr := patchConflict(wo, &patch, process); aerr != nil {
 		return aerr
+	}
+	if err := a.chooseStock(ctx, "", []store.WorkOrder{*wo}, &patch); err != nil {
+		return err
 	}
 	next, changes := patch.apply(*wo)
 	return a.perform(ctx, w, acc, action{
