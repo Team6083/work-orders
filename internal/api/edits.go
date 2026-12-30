@@ -334,7 +334,7 @@ func (a *App) updateWorkOrder(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	next, changes := in.apply(*wo)
+	_, changes := in.apply(*wo)
 	changed := in.changedFields(wo, changes)
 	if !editable(changed, wo, acc.manage()) {
 		return errInvalidTransition()
@@ -345,7 +345,7 @@ func (a *App) updateWorkOrder(w http.ResponseWriter, r *http.Request) error {
 	if err := a.chooseStock(ctx, "", []store.WorkOrder{*wo}, &in); err != nil {
 		return err
 	}
-	next, changes = in.apply(*wo)
+	next, changes := in.apply(*wo)
 	if len(changes) == 0 {
 		return a.writeWorkOrder(ctx, w, *wo)
 	}
