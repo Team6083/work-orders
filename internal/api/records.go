@@ -383,8 +383,8 @@ func (a *App) createRecord(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	// A record has no version; the ETag is that of its work order.
-	writeCreated(w, apiPrefix+"/work-orders/"+saved.ID+"/records/"+rec.ID, saved.Version, v)
+	w.Header().Set("Location", apiPrefix+"/work-orders/"+saved.ID+"/records/"+rec.ID)
+	httpx.WriteJSON(w, http.StatusCreated, v)
 	return nil
 }
 

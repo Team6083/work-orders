@@ -243,8 +243,11 @@ type WorkOrderEvent struct {
 	ID          string `bson:"_id"`
 	WorkOrderID string `bson:"workOrderId"`
 	// Seq increases by one with every event of the work order.
-	Seq        int64     `bson:"seq"`
-	Actor      string    `bson:"actor"`
+	Seq   int64  `bson:"seq"`
+	Actor string `bson:"actor"`
+	// OnBehalfOf is the person a system acted for, nil when the actor acted for
+	// themselves.
+	OnBehalfOf *string   `bson:"onBehalfOf"`
 	Action     string    `bson:"action"`
 	ObjectType string    `bson:"objectType"`
 	ObjectID   string    `bson:"objectId"`

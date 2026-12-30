@@ -57,10 +57,10 @@ request and response of the API tests is validated against `api/openapi.yaml`.
 
 | Behaviour | Tests (file) |
 | --- | --- |
-| One submission creates one order with one work order per item, in the order sent; the requester is the actor of the history; one audit record names the service account and the requester | `TestIntake` (`internal/api/intake_test.go`) |
+| One submission creates one order with one work order per item, in the order sent; the history names the service account and, as `onBehalfOf`, the requester | `TestIntake` (`internal/api/intake_test.go`) |
 | A repeated `requestId` returns the order and writes nothing, also when names, part data or the order of the items changed, or the chosen process was retired since; a changed title or quantity is 409 `request_conflict` | `TestIntake` |
 | Ten identical requests at once create one order | `TestIntakeConcurrentDuplicates` |
-| Only a service account with a role of `INTAKE_ROLES` may submit; all field errors are reported and nothing is written; bad references are refused | `TestIntakeRejects`, `TestIntakeWithoutRoles` |
+| Only a service account with a role of `INTAKE_ROLES` may submit; all field errors are reported and nothing is written; bad references are refused; ordering by hand with a `requester` is 403 | `TestIntakeRejects`, `TestIntakeWithoutRoles` |
 | A requester who is unknown gets a snapshot, an existing one is not overwritten | `TestIntakeRequesterSnapshot` |
 | Anyone allowed can order by hand; several processes per order; progress follows the work orders | `TestManualOrder` (`internal/api/orders_test.go`) |
 | Field limits, fields only a manager may set, unknown workshop and process, retired process, no parts catalog | `TestManualOrderValidation` |

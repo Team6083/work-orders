@@ -29,7 +29,7 @@ info:
       returns 412 `version_conflict`; a malformed header returns 400
       `invalid_request` with `details.fields[].field` set to `If-Match`.
       Records have no version: adding one needs no `If-Match`, voiding one needs
-      the `ETag` of its work order, and both return the new one of the work order.
+      the `ETag` of its work order and returns the new one.
       The version of an outsource job also increases when work orders join or
       leave it and when its stage changes by itself.
     * A modification that changes nothing is not written, does not bump the
@@ -390,9 +390,8 @@ paths:
 
         Creates one order with one work order per item, numbered in the order sent, or
         nothing at all. The requester is the one the sending system names; that person
-        is the actor of the history, and is recorded as a user when not yet known. A
-        new order writes the audit record `order_submit`, whose `actor` is the service
-        account and whose `onBehalfOf` is the requester.
+        is recorded as a user when not yet known. The `create` event in the history has
+        the service account as `actor` and the requester as `onBehalfOf`.
 
         `requestId` makes retries safe. A repeat of the same `system` and `requestId`
         with the same user-entered content returns 200 with the order as it is now and
@@ -488,8 +487,8 @@ paths:
       summary: Order by hand (`work_orders:create`)
       description: |
         Creates one order with one work order per item, numbered in the order sent, or
-        nothing at all. The caller is the requester. Fields only a manager may set are
-        rejected as `unknown_field`. All field errors are reported at once, with paths
+        nothing at all. The caller is the requester; sending `requester` is 403. Fields
+        only a manager may set are rejected as `unknown_field`. All field errors are reported at once, with paths
         such as `items[2].quantity`.
 
         A `processId` must name a process of the workshop (400 `not_found`); a retired
@@ -1375,9 +1374,10 @@ paths:
             schema: {$ref: "#/components/schemas/RecordCreate"}
       responses:
         "201":
-          description: The record with the updated work order; the `ETag` is that of the work order.
+          description: |
+            The record with the updated work order, whose `version` is the new one. No
+            `ETag`, as records have no version.
           headers:
-            ETag: {$ref: "#/components/headers/ETag"}
             Location: {$ref: "#/components/headers/Location"}
             X-Request-ID: {$ref: "#/components/headers/XRequestID"}
             X-App-Version: {$ref: "#/components/headers/XAppVersion"}
@@ -2728,7 +2728,7 @@ components:
         to: {description: "The new value, null when removed."}
     Event:
       type: object
-      required: [id, workOrderId, action, objectType, objectId, at, actor, changes, reason, automatic]
+      required: [id, workOrderId, action, objectType, objectId, at, actor, onBehalfOf, changes, reason, automatic]
       properties:
         id: {type: string}
         workOrderId: {type: string}
@@ -2737,6 +2737,11 @@ components:
         objectId: {type: string}
         at: {type: string, format: date-time}
         actor: {$ref: "#/components/schemas/Actor"}
+        onBehalfOf:
+          description: The person a system acted for; null when the actor acted for themselves.
+          oneOf:
+            - {$ref: "#/components/schemas/Actor"}
+            - {type: "null"}
         changes:
           type: array
           items: {$ref: "#/components/schemas/EventChange"}

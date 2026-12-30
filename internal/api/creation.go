@@ -181,6 +181,10 @@ func (a *App) checkReferences(ctx context.Context, workshopID string, items []it
 type submission struct {
 	order store.Order
 	works []store.WorkOrder
+	// actor made the submission, for the requester onBehalfOf when it is a
+	// system.
+	actor      string
+	onBehalfOf *string
 	// intake is set for a submission of another system.
 	intake *store.IntakeRequest
 }
@@ -218,7 +222,7 @@ func (s *submission) add(itemID *string, part store.Part, in itemInput, parts ma
 }
 
 // insert numbers and writes a submission in one transaction, and returns the
-// order as written. The requester is the actor of the history.
+// order as written. The history names who made it.
 func (a *App) insert(ctx context.Context, s submission) (store.Order, error) {
 	var order store.Order
 	err := a.Store.RunTxRetrying(ctx, func(ctx context.Context) error {
@@ -249,7 +253,7 @@ func (a *App) insert(ctx context.Context, s submission) (store.Order, error) {
 		for i := range works {
 			works[i].No = first + int64(i)
 			events[i] = store.WorkOrderEvent{
-				ID: store.NewID(), WorkOrderID: works[i].ID, Seq: works[i].EventSeq, Actor: order.RequesterID,
+				ID: store.NewID(), WorkOrderID: works[i].ID, Seq: works[i].EventSeq, Actor: s.actor, OnBehalfOf: s.onBehalfOf,
 				Action: store.ActionCreate, ObjectType: store.ObjectWorkOrder, ObjectID: works[i].ID, At: order.CreatedAt,
 				Changes: []store.Change{{Field: "status", From: nil, To: works[i].Status}},
 			}

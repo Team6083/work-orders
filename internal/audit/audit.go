@@ -19,10 +19,7 @@ type Change struct {
 
 // Entry is one audit record.
 type Entry struct {
-	Actor string
-	// OnBehalfOf is the person a system acted for, empty when the actor acted
-	// for themselves.
-	OnBehalfOf string
+	Actor      string
 	Action     string
 	ObjectType string
 	ObjectID   string
@@ -46,9 +43,6 @@ func (a *Logger) Log(ctx context.Context, e Entry) {
 		slog.String("objectType", e.ObjectType),
 		slog.String("objectId", e.ObjectID),
 		slog.String("at", a.now().UTC().Format(time.RFC3339Nano)),
-	}
-	if e.OnBehalfOf != "" {
-		attrs = append(attrs, slog.String("onBehalfOf", e.OnBehalfOf))
 	}
 	if len(e.Changes) > 0 {
 		attrs = append(attrs, slog.Any("changes", e.Changes))

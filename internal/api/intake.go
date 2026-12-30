@@ -17,7 +17,6 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
-	"github.com/team6083/work-orders/internal/audit"
 	"github.com/team6083/work-orders/internal/auth"
 	"github.com/team6083/work-orders/internal/httpx"
 	"github.com/team6083/work-orders/internal/store"
@@ -238,7 +237,8 @@ func (a *App) intake(w http.ResponseWriter, r *http.Request) error {
 
 	t := now()
 	s := submission{order: newOrder(ws.ID, in.Title, in.Requester.ID,
-		store.OrderSource{System: in.System, ProjectKey: &in.ProjectKey, BomReleaseNo: in.BomReleaseNo}, t)}
+		store.OrderSource{System: in.System, ProjectKey: &in.ProjectKey, BomReleaseNo: in.BomReleaseNo}, t),
+		actor: caller.Sub, onBehalfOf: &in.Requester.ID}
 	for _, item := range in.Items {
 		s.add(&item.ItemID, store.Part{
 			PartNumber: item.PartNumber, Name: item.Name, Revision: item.Revision, Material: item.Material,
@@ -263,9 +263,6 @@ func (a *App) intake(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	a.Audit.Log(ctx, audit.Entry{
-		Actor: caller.Sub, OnBehalfOf: in.Requester.ID, Action: "order_submit", ObjectType: "order", ObjectID: order.ID,
-	})
 	a.addRequester(ctx, in.Requester)
 	view, err := a.fullOrderView(ctx, &order)
 	if err != nil {

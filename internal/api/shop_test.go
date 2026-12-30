@@ -227,6 +227,7 @@ type event struct {
 	ObjectType string  `json:"objectType"`
 	ObjectID   string  `json:"objectId"`
 	Actor      ref     `json:"actor"`
+	OnBehalfOf *ref    `json:"onBehalfOf"`
 	Reason     *string `json:"reason"`
 	Automatic  bool    `json:"automatic"`
 	Changes    []struct {

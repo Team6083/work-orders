@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -53,6 +54,8 @@ type orderCreate struct {
 	Title    string       `json:"title"`
 	Workshop *string      `json:"workshop"`
 	Items    []manualItem `json:"items"`
+	// Requester is refused: only a system may order for someone else.
+	Requester json.RawMessage `json:"requester"`
 }
 
 // authenticateFor admits a caller who holds scope on some workshop. Orders and
@@ -81,6 +84,9 @@ func (a *App) createOrder(w http.ResponseWriter, r *http.Request) error {
 	var in orderCreate
 	if aerr := httpx.DecodeJSON(w, r, &in); aerr != nil {
 		return aerr
+	}
+	if in.Requester != nil {
+		return errForbidden()
 	}
 	var fe httpx.FieldErrors
 	fe.Add(httpx.CheckName("title", in.Title, 1, maxTitle))
@@ -114,7 +120,7 @@ func (a *App) createOrder(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	s := submission{order: newOrder(ws.ID, in.Title, p.Sub, store.OrderSource{System: store.SystemManual}, now())}
+	s := submission{order: newOrder(ws.ID, in.Title, p.Sub, store.OrderSource{System: store.SystemManual}, now()), actor: p.Sub}
 	for _, item := range in.Items {
 		s.add(nil, store.Part(item.Part), item.itemInput, parts)
 	}

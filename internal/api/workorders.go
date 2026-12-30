@@ -401,6 +401,7 @@ type eventView struct {
 	ObjectID    string         `json:"objectId"`
 	At          time.Time      `json:"at"`
 	Actor       actorView      `json:"actor"`
+	OnBehalfOf  *actorView     `json:"onBehalfOf"`
 	Changes     []store.Change `json:"changes"`
 	Reason      *string        `json:"reason"`
 	Automatic   bool           `json:"automatic"`
@@ -444,9 +445,12 @@ func (a *App) listWorkOrderEvents(w http.ResponseWriter, r *http.Request) error 
 		events = events[:page.Limit]
 		next = httpx.EncodeCursor(eventCursor{Before: events[len(events)-1].Seq})
 	}
-	ids := make([]string, len(events))
-	for i, e := range events {
-		ids[i] = e.Actor
+	var ids []string
+	for _, e := range events {
+		ids = append(ids, e.Actor)
+		if e.OnBehalfOf != nil {
+			ids = append(ids, *e.OnBehalfOf)
+		}
 	}
 	us := a.usersByID(ctx, ids...)
 	out := make([]eventView, len(events))
@@ -455,6 +459,10 @@ func (a *App) listWorkOrderEvents(w http.ResponseWriter, r *http.Request) error 
 			ID: e.ID, WorkOrderID: e.WorkOrderID, Action: e.Action, ObjectType: e.ObjectType, ObjectID: e.ObjectID,
 			At: e.At.UTC(), Actor: us.actor(e.Actor), Changes: e.Changes, Reason: e.Reason,
 			Automatic: e.Automatic,
+		}
+		if e.OnBehalfOf != nil {
+			person := us.actor(*e.OnBehalfOf)
+			out[i].OnBehalfOf = &person
 		}
 	}
 	httpx.WriteJSON(w, http.StatusOK, httpx.NewPaged(out, next))

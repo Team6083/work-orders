@@ -63,8 +63,9 @@ func TestIntake(t *testing.T) {
 		t.Fatalf("%+v", first)
 	}
 	history := s.events(first.ID)
-	if len(history) != 1 || history[0].Action != "create" || history[0].Actor.ID != "carol" ||
-		history[0].Actor.Name != "Carol Lin" || history[0].ObjectID != first.ID || history[0].ObjectType != "work_order" {
+	if len(history) != 1 || history[0].Action != "create" || history[0].Actor != (ref{"svc", "part-numbers-svc"}) ||
+		history[0].OnBehalfOf == nil || *history[0].OnBehalfOf != (ref{"carol", "Carol Lin"}) ||
+		history[0].ObjectID != first.ID || history[0].ObjectType != "work_order" {
 		t.Fatalf("%+v", history)
 	}
 
@@ -88,12 +89,6 @@ func TestIntake(t *testing.T) {
 		replayed.WorkOrders[2].Part["name"] != "Part i3" || s.count("orders") != 1 || s.count("workOrders") != 3 ||
 		s.count("workOrderEvents") != 3 {
 		t.Fatalf("%s", r.Body)
-	}
-
-	// The repeat wrote no audit record.
-	if len(s.auditLines("order_submit")) != 1 ||
-		len(s.auditLines(`"action":"order_submit"`, `"actor":"svc"`, `"onBehalfOf":"carol"`, `"objectId":"`+o.ID+`"`)) != 1 {
-		t.Fatalf("%v", s.auditLines("order_submit"))
 	}
 
 	other := intakeBody(full, root, intakeItem("i3"))
@@ -159,8 +154,16 @@ func TestIntakeRejects(t *testing.T) {
 	stock["stockSpec"] = "PC"
 	s.fieldError(post(intakeBody(stock)), "items[0].stockSpec", "invalid")
 
+	// A claim that is not a name is refused by itself, too.
+	extra := intakeBody(intakeItem("i1"))
+	extra["requester"] = m{"id": "carol", "name": "Carol Lin", "profile": m{"given_name": "Carol", "email": "x"}}
+	s.fieldError(post(extra), "requester.profile.email", "unknown_field")
+
 	if n := s.count("orders") + s.count("workOrders") + s.count("intakeRequests"); n != 0 {
 		t.Fatalf("%d documents written", n)
+	}
+	if n, err := s.env.Store.Users().CountDocuments(context.Background(), m{"_id": "carol"}); err != nil || n != 0 {
+		t.Fatalf("%d snapshots of the requester, %v", n, err)
 	}
 }
 
@@ -170,7 +173,19 @@ func TestIntakeWithoutRoles(t *testing.T) {
 	for _, token := range []string{s.svc, s.admin, s.alice} {
 		s.code(s.do("POST", intakePath, token, intakeBody(intakeItem("i1"))), 403, "forbidden")
 	}
-	s.order(s.alice, "Still works", item("Jig"))
+	made := s.order(s.alice, "Still works", item("Jig"))
+	if e := s.events(made.WorkOrders[0].ID)[0]; e.Actor.ID != "alice" || e.OnBehalfOf != nil {
+		t.Fatalf("%+v", e)
+	}
+
+	// Ordering by hand is always for oneself.
+	for _, requester := range []any{m{"id": "carol", "name": "Carol Lin"}, m{"id": "alice", "name": "Test alice"}, nil} {
+		body := m{"title": "x", "items": []m{item("Jig")}, "requester": requester}
+		s.code(s.do("POST", "/orders", s.alice, body, apitest.InvalidRequest()), 403, "forbidden")
+	}
+	if n := s.count("orders"); n != 1 {
+		t.Fatalf("%d orders", n)
+	}
 }
 
 func TestIntakeRequesterSnapshot(t *testing.T) {
