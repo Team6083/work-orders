@@ -25,7 +25,7 @@ func newShop(t *testing.T, opts ...apitest.Option) *shop {
 	s.alice, s.boss, s.mia = s.signIn("alice"), s.signIn("boss"), s.signIn("mia")
 	s.bind("user", "boss", "production_manager")
 	s.bind("user", "mia", "maker")
-	s.svc = s.user("svc", apitest.WithRealmRoles("intake"))
+	s.svc = s.user("svc", apitest.AsServiceAccount("part-numbers-svc"), apitest.WithRealmRoles("intake"))
 	s.milling = s.process("Milling")
 	return s
 }

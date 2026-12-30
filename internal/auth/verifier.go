@@ -170,6 +170,7 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*Principal, error) {
 	groups := v.groups(all[v.cfg.OIDCGroupsClaim])
 
 	p := NewPrincipal(v.cfg, std.Subject, name, claims.Email, groups, realm, client)
+	p.ServiceAccount = service
 	if !service {
 		p.Profile = nameProfile(all)
 	}

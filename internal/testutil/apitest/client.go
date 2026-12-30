@@ -173,6 +173,14 @@ func WithGroups(groups ...string) func(*testutil.Token) {
 	return func(tk *testutil.Token) { tk.Groups = groups }
 }
 
+// AsServiceAccount makes the token one that Keycloak issues to client itself.
+func AsServiceAccount(client string) func(*testutil.Token) {
+	return func(tk *testutil.Token) {
+		tk.Name, tk.PreferredUsername = "", "service-account-"+client
+		tk.Extra = map[string]any{"azp": client}
+	}
+}
+
 // WithRealmRoles sets the token's realm roles.
 func WithRealmRoles(roles ...string) func(*testutil.Token) {
 	return func(tk *testutil.Token) { tk.RealmRoles = roles }

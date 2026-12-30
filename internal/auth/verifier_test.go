@@ -294,7 +294,7 @@ func TestServiceAccountNaming(t *testing.T) {
 			tk.Extra = map[string]any{"azp": tc.azp}
 		}
 		p, err := v.Verify(context.Background(), iss.Sign(t, tk))
-		if err != nil || p.Name != tc.wantName || (p.Profile != nil) != tc.profile {
+		if err != nil || p.Name != tc.wantName || (p.Profile != nil) != tc.profile || p.ServiceAccount == tc.profile {
 			t.Errorf("%s: %v %+v", name, err, p)
 		}
 	}

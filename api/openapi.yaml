@@ -28,8 +28,8 @@ info:
       missing header or `*` returns 428 `if_match_required`; a stale or weak tag
       returns 412 `version_conflict`; a malformed header returns 400
       `invalid_request` with `details.fields[].field` set to `If-Match`.
-      Records have no version: adding one needs no `If-Match`, and voiding one
-      needs the `ETag` of its work order.
+      Records have no version: adding one needs no `If-Match`, voiding one needs
+      the `ETag` of its work order, and both return the new one of the work order.
       The version of an outsource job also increases when work orders join or
       leave it and when its stage changes by itself.
     * A modification that changes nothing is not written, does not bump the
@@ -384,12 +384,15 @@ paths:
       operationId: submitIntake
       summary: Submit an order on behalf of a user (systems in `INTAKE_ROLES`)
       description: |
-        Only a token with a role of `INTAKE_ROLES` is accepted; bindings and being a
-        server admin do not count. When `INTAKE_ROLES` is unset every caller gets 403.
+        Only a service account with a role of `INTAKE_ROLES` is accepted. Everyone else
+        gets 403, also a person with such a role; bindings and being a server admin do
+        not count. When `INTAKE_ROLES` is unset every caller gets 403.
 
         Creates one order with one work order per item, numbered in the order sent, or
         nothing at all. The requester is the one the sending system names; that person
-        is the actor of the history, and is recorded as a user when not yet known.
+        is the actor of the history, and is recorded as a user when not yet known. A
+        new order writes the audit record `order_submit`, whose `actor` is the service
+        account and whose `onBehalfOf` is the requester.
 
         `requestId` makes retries safe. A repeat of the same `system` and `requestId`
         with the same user-entered content returns 200 with the order as it is now and
@@ -1372,8 +1375,9 @@ paths:
             schema: {$ref: "#/components/schemas/RecordCreate"}
       responses:
         "201":
-          description: The record with the updated work order. No `ETag`, as records have no version.
+          description: The record with the updated work order; the `ETag` is that of the work order.
           headers:
+            ETag: {$ref: "#/components/headers/ETag"}
             Location: {$ref: "#/components/headers/Location"}
             X-Request-ID: {$ref: "#/components/headers/XRequestID"}
             X-App-Version: {$ref: "#/components/headers/XAppVersion"}
@@ -2407,7 +2411,7 @@ components:
           additionalProperties: false
           required: [id, name]
           properties:
-            id: {type: string, minLength: 1, maxLength: 100, description: Token `sub`.}
+            id: {type: string, minLength: 1, maxLength: 100, description: "The person's Keycloak user id, the `sub` of their tokens."}
             name: {type: string, minLength: 1, maxLength: 200}
             profile: {$ref: "#/components/schemas/RequesterProfile"}
         projectKey: {type: string, minLength: 1, maxLength: 100}

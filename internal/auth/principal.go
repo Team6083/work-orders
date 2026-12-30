@@ -18,6 +18,8 @@ type Principal struct {
 	// service account, its client id.
 	Name  string
 	Email string
+	// ServiceAccount: the token was issued to a client itself, not to a person.
+	ServiceAccount bool
 	// Profile holds the token's name claims, nil if it has none.
 	Profile store.NameProfile
 	// IssuedAt is the token's "iat", zero if it has none.

@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+
 	"github.com/team6083/work-orders/internal/testutil/apitest"
 )
 
@@ -88,6 +90,12 @@ func TestIntake(t *testing.T) {
 		t.Fatalf("%s", r.Body)
 	}
 
+	// The repeat wrote no audit record.
+	if len(s.auditLines("order_submit")) != 1 ||
+		len(s.auditLines(`"action":"order_submit"`, `"actor":"svc"`, `"onBehalfOf":"carol"`, `"objectId":"`+o.ID+`"`)) != 1 {
+		t.Fatalf("%v", s.auditLines("order_submit"))
+	}
+
 	other := intakeBody(full, root, intakeItem("i3"))
 	other["title"] = "Second batch"
 	s.code(s.do("POST", intakePath, s.svc, other), 409, "request_conflict")
@@ -109,8 +117,11 @@ func TestIntakeRejects(t *testing.T) {
 	s := newShop(t)
 	post := func(body m) *apitest.Resp { return s.do("POST", intakePath, s.svc, body, apitest.InvalidRequest()) }
 
-	// Only the role counts: not a binding, not being a server admin.
-	for _, token := range []string{s.alice, s.boss, s.admin} {
+	// Only a service account with the role: not a person with it, another
+	// service account, a binding or a server admin.
+	person := s.user("dave", apitest.WithRealmRoles("intake"))
+	otherSystem := s.user("other", apitest.AsServiceAccount("other"))
+	for _, token := range []string{s.alice, s.boss, s.admin, person, otherSystem} {
 		s.code(s.do("POST", intakePath, token, intakeBody(intakeItem("i1"))), 403, "forbidden")
 	}
 	s.code(s.do("POST", intakePath, "", intakeBody(intakeItem("i1"))), 401, "unauthenticated")
@@ -174,7 +185,7 @@ func TestIntakeRequesterSnapshot(t *testing.T) {
 		return out
 	}
 	s.status(s.do("POST", intakePath, s.svc, intakeBody(intakeItem("i1"))), 201)
-	if u := stored("carol"); u["name"] != "Carol Lin" || u["tokenIat"] != nil {
+	if u := stored("carol"); u["name"] != "Carol Lin" || u["tokenIat"] != bson.DateTime(0) {
 		t.Fatalf("%v", u)
 	}
 	// Someone already known keeps their own snapshot.

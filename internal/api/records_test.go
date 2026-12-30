@@ -115,7 +115,7 @@ func TestRecordsFromIntakeToCompletion(t *testing.T) {
 	r := f.status(f.add(f.mia, id, m{"kind": "production", "quantity": 10, "note": "first run"}), 201)
 	var made record
 	r.Decode(t, &made)
-	if r.Header.Get("Location") != "/api/v1/work-orders/"+id+"/records/"+made.ID || etag(r) != "" ||
+	if r.Header.Get("Location") != "/api/v1/work-orders/"+id+"/records/"+made.ID || etag(r) != `"3"` ||
 		made.WorkOrderID != id || made.Kind != "production" || *made.Quantity != 10 || made.Passed != nil ||
 		made.Note != "first run" || made.CreatedBy.ID != "mia" || made.CreatedBy.Name != "Test mia" || made.VoidedBy != nil ||
 		made.WorkOrder.Assignee == nil || made.WorkOrder.Assignee.ID != "mia" || made.WorkOrder.Version != 3 {

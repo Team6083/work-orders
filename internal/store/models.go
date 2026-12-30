@@ -13,7 +13,8 @@ type User struct {
 	Name    string      `bson:"name"`
 	Profile NameProfile `bson:"profile"` // null when there are no name claims
 	// TokenIat is the "iat" of the token the snapshot came from, nil when it
-	// did not come from a dated token.
+	// did not come from a dated token, and 1970 when another system told about
+	// the person.
 	TokenIat *time.Time `bson:"tokenIat"`
 	// SearchNames are lower-case values a user search matches the start of.
 	SearchNames []string `bson:"searchNames"`

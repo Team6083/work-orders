@@ -86,9 +86,13 @@ with a token from the client credentials grant:
    to the client's scope.
 4. When `ALLOWED_ROLES` is set, assign the service account one of those roles
    too; without it every call is 403 `missing_role`.
+5. Keep the default `profile` client scope on the client. A service account is
+   recognised by its `preferred_username`, `service-account-<client-id>`; without
+   that claim every submission is 403 `forbidden`.
 
-The sending system is trusted to name the requester and to have checked that
-person's permissions.
+Only service accounts may submit: a person with the role gets 403. The sending
+system is trusted to name the requester, by their Keycloak user id (`sub`), and to
+have checked that person's permissions.
 
 ## Reading partbook
 

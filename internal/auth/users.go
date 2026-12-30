@@ -162,10 +162,10 @@ func (u *Users) replaceOlder(ctx context.Context, p *Principal) error {
 }
 
 // AddMissing records a person another system told about, unless there is a
-// snapshot already. The snapshot has no "iat", so the person's own token
+// snapshot already. The snapshot is dated 1970, so the person's own token
 // replaces it.
 func (u *Users) AddMissing(ctx context.Context, sub, name string, profile store.NameProfile) error {
-	return u.insertMissing(ctx, &Principal{Sub: sub, Name: name, Profile: profile})
+	return u.insertMissing(ctx, &Principal{Sub: sub, Name: name, Profile: profile, IssuedAt: time.Unix(0, 0)})
 }
 
 // Get returns the user with the given sub, or ErrUserNotFound.

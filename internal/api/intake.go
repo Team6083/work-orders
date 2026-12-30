@@ -17,6 +17,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 
+	"github.com/team6083/work-orders/internal/audit"
 	"github.com/team6083/work-orders/internal/auth"
 	"github.com/team6083/work-orders/internal/httpx"
 	"github.com/team6083/work-orders/internal/store"
@@ -143,17 +144,18 @@ func (b *intakeBody) contentHash(workshopKey string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// intakeAccess authorizes a system that submits orders. Only INTAKE_ROLES
-// count: neither bindings nor being a server admin do.
-func (a *App) intakeAccess(r *http.Request) error {
+// intakeAccess authorizes a system that submits orders: a service account with
+// one of INTAKE_ROLES. Neither bindings nor being a server admin count, and a
+// person is refused whatever their roles, as the request names its requester.
+func (a *App) intakeAccess(r *http.Request) (*auth.Principal, error) {
 	p, err := a.Authenticator.Authenticate(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !p.HasAnyRole(a.Config.IntakeRoles) {
-		return errForbidden()
+	if !p.ServiceAccount || !p.HasAnyRole(a.Config.IntakeRoles) {
+		return nil, errForbidden()
 	}
-	return nil
+	return p, nil
 }
 
 // received returns the earlier submission with this request id, or nil.
@@ -187,7 +189,8 @@ func (a *App) replay(w http.ResponseWriter, r *http.Request, earlier *store.Inta
 }
 
 func (a *App) intake(w http.ResponseWriter, r *http.Request) error {
-	if err := a.intakeAccess(r); err != nil {
+	caller, err := a.intakeAccess(r)
+	if err != nil {
 		return err
 	}
 	ctx := r.Context()
@@ -260,6 +263,9 @@ func (a *App) intake(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	a.Audit.Log(ctx, audit.Entry{
+		Actor: caller.Sub, OnBehalfOf: in.Requester.ID, Action: "order_submit", ObjectType: "order", ObjectID: order.ID,
+	})
 	a.addRequester(ctx, in.Requester)
 	view, err := a.fullOrderView(ctx, &order)
 	if err != nil {
