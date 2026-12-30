@@ -8,6 +8,7 @@
 .env
 .env.local
 examples/docker-compose.override.yml
+examples/docker-compose.override.yaml
 
 # Editors and OS
 .idea/
